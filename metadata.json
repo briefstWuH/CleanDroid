@@ -1,0 +1,6 @@
+{
+  "name": "CleanDroid Pro",
+  "description": "Native Android 18 Speicherbereinigung für Google Pixel 8 Pro mit Kotlin, Jetpack Compose, Shizuku, Dry-Run-Sicherheitsengine und vollständigem Gradle-Projekt.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
