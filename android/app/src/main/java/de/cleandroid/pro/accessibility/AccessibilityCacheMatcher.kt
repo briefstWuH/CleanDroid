@@ -50,10 +50,8 @@ object AccessibilityCacheMatcher {
     private val ALLOWED_STORAGE_SECTION_LABELS = setOf(
         "speicher und cache",
         "speicher & cache",
-        "speicher",
         "storage & cache",
-        "storage and cache",
-        "storage"
+        "storage and cache"
     )
 
     private val ALLOWED_CLEAR_CACHE_LABELS = setOf(

@@ -223,6 +223,8 @@ class CacheAccessibilityService : AccessibilityService() {
                 if (clicked) {
                     phase = StepPhase.WAIT_STORAGE_SCREEN
                     storageClickElapsedMs = SystemClock.elapsedRealtime()
+                    scrollAttempts = 0
+                    lastScrollElapsedMs = 0L
                     mainHandler.removeCallbacks(pollWindowRunnable)
                     mainHandler.postDelayed(pollWindowRunnable, MIN_STORAGE_SETTLE_MS + 40L)
                     return true
@@ -230,8 +232,8 @@ class CacheAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Scroll once or twice in case "Speicher & Cache" is below the fold on smaller displays
-        if (scrollAttempts < 2 && (now - lastScrollElapsedMs) >= 450L) {
+        // Scroll up to 4 times in case "Speicher und Cache" is below the fold on Android 17 App-Info
+        if (scrollAttempts < 4 && (now - lastScrollElapsedMs) >= 350L) {
             val scrollable = findFirstScrollable(root)
             if (scrollable != null) {
                 scrollAttempts++
@@ -252,6 +254,14 @@ class CacheAccessibilityService : AccessibilityService() {
         }
 
         if (clearCacheMatches.isEmpty()) {
+            if (elapsedOnStorage >= 900L && scrollAttempts < 2 && (now - lastScrollElapsedMs) >= 450L) {
+                val scrollable = findFirstScrollable(root)
+                if (scrollable != null) {
+                    scrollAttempts++
+                    lastScrollElapsedMs = now
+                    scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                }
+            }
             return false
         }
 
@@ -352,7 +362,7 @@ class CacheAccessibilityService : AccessibilityService() {
         if (roots.isEmpty()) return "[root=null]"
         val parts = mutableListOf<String>()
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 12 || parts.size >= 14) return
+            if (node == null || depth > 24 || parts.size >= 24) return
             val label = (node.text ?: node.contentDescription)?.toString()?.trim()?.replace("\n", " ")
             if (!label.isNullOrBlank()) {
                 val shortId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
@@ -364,8 +374,8 @@ class CacheAccessibilityService : AccessibilityService() {
                 walk(node.getChild(i), depth + 1)
             }
         }
-        walk(roots.first(), 0)
-        return "[UI: ${parts.joinToString(" | ").take(260)}]"
+        roots.forEach { walk(it, 0) }
+        return "[UI(roots=${roots.size}): ${parts.joinToString(" | ").take(420)}]"
     }
 
     private fun advanceToNext(cleaned: Boolean, alreadyEmpty: Boolean, detail: String) {

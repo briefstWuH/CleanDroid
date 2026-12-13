@@ -45,8 +45,10 @@ class AccessibilityCacheMatcherTest {
         assertTrue(AccessibilityCacheMatcher.isStorageSectionLabel("Speicher & Cache"))
         assertTrue(AccessibilityCacheMatcher.isStorageSectionLabel("Storage & cache"))
         assertTrue(AccessibilityCacheMatcher.isStorageSectionLabel("Storage and cache"))
-        assertTrue(AccessibilityCacheMatcher.isStorageSectionLabel("Speicher"))
 
+        // Bare "Speicher" / "Storage" opens Media-Auswahl on Android 17 and must NOT be matched
+        assertFalse(AccessibilityCacheMatcher.isStorageSectionLabel("Speicher"))
+        assertFalse(AccessibilityCacheMatcher.isStorageSectionLabel("Storage"))
         assertFalse(AccessibilityCacheMatcher.isStorageSectionLabel("Speicherinhalt löschen"))
         assertFalse(AccessibilityCacheMatcher.isStorageSectionLabel("Speicherplatz verwalten"))
         assertFalse(AccessibilityCacheMatcher.isStorageSectionLabel("Clear storage"))
