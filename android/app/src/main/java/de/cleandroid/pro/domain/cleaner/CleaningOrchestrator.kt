@@ -356,6 +356,12 @@ class CleaningOrchestrator(
         val measuredFreed = (afterAvailable - beforeAvailable).coerceAtLeast(0L)
         val finishedAt = System.currentTimeMillis()
 
+        val summaryText = if (trimmedCachesGlobally && measuredFreed < 1024L * 1024L) {
+            "System-Cache-Trimming abgeschlossen (real freigegeben: ${formatBytes(measuredFreed)}). Rest-Caches laufender/geschützter Apps lassen sich auf Android 17 ohne Root nur einzeln über ‚Android-Dialog‘ leeren."
+        } else {
+            "$succeeded bereinigt, $failed fehlgeschlagen/Fallback, real freigegeben: ${formatBytes(measuredFreed)}"
+        }
+
         CleaningExecutionReport(
             planId = plan.planId,
             startedAtMillis = startedAt,
@@ -367,7 +373,7 @@ class CleaningOrchestrator(
             succeededCount = succeeded,
             failedCount = failed,
             fallbackRequiredPackages = fallbackPackages,
-            summary = "$succeeded bereinigt, $failed fehlgeschlagen/Fallback, real freigegeben: ${formatBytes(measuredFreed)}",
+            summary = summaryText,
             logs = logs
         )
     }

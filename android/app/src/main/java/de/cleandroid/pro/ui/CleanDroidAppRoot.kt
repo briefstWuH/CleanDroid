@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.AlertDialog
@@ -42,6 +44,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -49,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -66,12 +71,16 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
 import de.cleandroid.pro.data.local.ExclusionRuleEntity
 import de.cleandroid.pro.domain.model.CleaningMethod
 import de.cleandroid.pro.domain.model.DiagnosticCheck
 import de.cleandroid.pro.domain.model.DryRunPlan
+import de.cleandroid.pro.domain.model.ScanCategory
 import de.cleandroid.pro.domain.model.ScheduleFrequency
 import de.cleandroid.pro.domain.model.ShizukuConnectionState
 import de.cleandroid.pro.ui.theme.AmberReview
@@ -96,6 +105,17 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
     val totalFreed by viewModel.totalFreedBytes.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val exclusions by viewModel.exclusions.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshShizukuState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var selectedTab by remember { mutableIntStateOf(0) }
 
@@ -199,7 +219,11 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     onNotificationsChange = { viewModel.updateNotifications(it) },
                     onBuildDebugReport = { viewModel.buildFullDebugReport() }
                 )
-                3 -> HistoryTab(history = history, totalFreedBytes = totalFreed)
+                3 -> HistoryTab(
+                    history = history,
+                    totalFreedBytes = totalFreed,
+                    onClearHistory = { viewModel.clearHistory() }
+                )
             }
         }
     }
@@ -259,6 +283,7 @@ private fun DashboardTab(
     )
 
     val scanForBar = uiState.scanResult
+    var activeFilter by remember { mutableStateOf<ScanCategory?>(null) }
     val sizeLookupForBar = remember(scanForBar) {
         buildMap<String, Long> {
             scanForBar?.files?.forEach { put(it.path, it.sizeBytes) }
@@ -476,8 +501,15 @@ private fun DashboardTab(
                 Text(
                     text = "Shizuku: ${shizukuState.name} · Dry-Run vor jeder Löschung aktiv",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF94A3B8)
+                    color = if (shizukuState == ShizukuConnectionState.CONNECTED_READY) Color(0xFF94A3B8) else AmberReview
                 )
+                if (shizukuState == ShizukuConnectionState.BINDER_NOT_RUNNING) {
+                    val ctx = LocalContext.current
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { openShizukuApp(ctx) }) {
+                        Text("Shizuku-App öffnen (Dienst starten)", color = AmberReview, maxLines = 1, softWrap = false)
+                    }
+                }
                 Spacer(Modifier.height(16.dp))
 
                 Button(
@@ -494,7 +526,20 @@ private fun DashboardTab(
         }
 
         uiState.scanResult?.let { scan ->
-            val selectableFiles = scan.files.filter { !it.isDirectory && !it.isExcluded }
+            val filterOptions: List<Pair<ScanCategory?, String>> = listOf(
+                null to "Alle (${scan.files.size})",
+                ScanCategory.OLD_APK to "APKs (${scan.files.count { it.category == ScanCategory.OLD_APK }})",
+                ScanCategory.SAFE_TEMP to "Temp (${scan.files.count { it.category == ScanCategory.SAFE_TEMP }})",
+                ScanCategory.INCOMPLETE_DOWNLOAD to "Downloads (${scan.files.count { it.category == ScanCategory.INCOMPLETE_DOWNLOAD }})",
+                ScanCategory.LARGE_FILE to "Groß (${scan.files.count { it.category == ScanCategory.LARGE_FILE }})",
+                ScanCategory.UNKNOWN_REVIEW to "Prüfung (${scan.files.count { it.category == ScanCategory.UNKNOWN_REVIEW }})"
+            )
+            val filteredFiles = if (activeFilter == null) {
+                scan.files
+            } else {
+                scan.files.filter { it.category == activeFilter }
+            }
+            val selectableFiles = filteredFiles.filter { !it.isDirectory && !it.isExcluded }
             val selectablePaths = selectableFiles.map { it.path }
             val allFilesSelected = selectablePaths.isNotEmpty() && selectablePaths.all { it in uiState.selectedManualFilePaths }
 
@@ -505,7 +550,7 @@ private fun DashboardTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Scan-Ergebnisse (${scan.files.size} Dateien, ${scan.duplicateGroups.size} Duplikatgruppen)",
+                        text = "Scan-Ergebnisse (${filteredFiles.size} Dateien, ${scan.duplicateGroups.size} Duplikatgruppen)",
                         style = MaterialTheme.typography.titleSmall,
                         color = Color(0xFF94A3B8),
                         modifier = Modifier.weight(1f)
@@ -521,14 +566,38 @@ private fun DashboardTab(
                             Text(
                                 text = if (allFilesSelected) "Keine wählen" else "Alle anhaken (${selectablePaths.size})",
                                 color = SkyAccent,
-                                style = MaterialTheme.typography.labelMedium
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
                 }
             }
 
-            items(scan.files, key = { it.path }) { file ->
+            if (scan.files.isNotEmpty()) {
+                item {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(filterOptions) { (cat, label) ->
+                            val isSelected = activeFilter == cat
+                            OutlinedButton(
+                                onClick = { activeFilter = cat },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (isSelected) SkyAccent else Color(0xFF94A3B8),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            items(filteredFiles, key = { it.path }) { file ->
                 val canSelect = !file.isDirectory && !file.isExcluded
                 val isChecked = file.path in uiState.selectedManualFilePaths
                 val shortPath = file.path
@@ -780,12 +849,22 @@ private fun AppsTab(
 ) {
     val context = LocalContext.current
     var sortByCache by remember { mutableStateOf(true) }
+    var searchQuery by remember { mutableStateOf("") }
     val rawApps = uiState.scanResult?.apps.orEmpty()
-    val sortedApps = remember(rawApps, sortByCache) {
-        if (sortByCache) {
-            rawApps.sortedByDescending { it.cacheBytes }
+    val sortedApps = remember(rawApps, sortByCache, searchQuery) {
+        val q = searchQuery.trim()
+        val filtered = if (q.isEmpty()) {
+            rawApps
         } else {
-            rawApps.sortedByDescending { it.totalBytes }
+            rawApps.filter {
+                it.appName.contains(q, ignoreCase = true) ||
+                    it.packageName.contains(q, ignoreCase = true)
+            }
+        }
+        if (sortByCache) {
+            filtered.sortedByDescending { it.cacheBytes }
+        } else {
+            filtered.sortedByDescending { it.totalBytes }
         }
     }
     val selectableApps = remember(sortedApps) {
@@ -1081,6 +1160,21 @@ private fun AppsTab(
                             )
                         }
                     }
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("App suchen (Name oder Paket)…", color = Color(0xFF64748B)) },
+                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = Color(0xFF64748B)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = SkyAccent,
+                            unfocusedBorderColor = Color(0xFF293347),
+                            focusedTextColor = Color(0xFFF1F5F9),
+                            unfocusedTextColor = Color(0xFFF1F5F9)
+                        )
+                    )
                 }
             }
 
@@ -1320,10 +1414,35 @@ private fun DiagnosticsAndSetupTab(
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("2. Speicherzugriff (MANAGE_EXTERNAL_STORAGE) öffnen") }
                 Button(
-                    onClick = onRequestShizuku,
+                    onClick = {
+                        when (shizukuState) {
+                            ShizukuConnectionState.BINDER_NOT_RUNNING -> openShizukuApp(context)
+                            ShizukuConnectionState.PERMISSION_REQUIRED -> onRequestShizuku()
+                            else -> onRefreshDiagnostics()
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = shizukuState == ShizukuConnectionState.PERMISSION_REQUIRED
-                ) { Text("3. Shizuku-Berechtigung anfordern (${shizukuState.name})") }
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = when (shizukuState) {
+                            ShizukuConnectionState.CONNECTED_READY -> EmeraldSafe
+                            ShizukuConnectionState.BINDER_NOT_RUNNING -> AmberReview
+                            else -> SkyAccent
+                        },
+                        contentColor = Color(0xFF0B0E14)
+                    )
+                ) {
+                    Text(
+                        text = when (shizukuState) {
+                            ShizukuConnectionState.BINDER_NOT_RUNNING -> "3. Shizuku-App öffnen (Dienst starten)"
+                            ShizukuConnectionState.PERMISSION_REQUIRED -> "3. Shizuku-Berechtigung anfordern"
+                            ShizukuConnectionState.CONNECTED_READY -> "3. Shizuku verbunden (CONNECTED_READY)"
+                            else -> "3. Shizuku prüfen (${shizukuState.name})"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 OutlinedButton(
                     onClick = { context.startActivity(PermissionHelper.createNativeStorageManagerIntent()) },
                     modifier = Modifier.fillMaxWidth()
@@ -1343,10 +1462,17 @@ private fun DiagnosticsAndSetupTab(
                 Text("Automatische Bereinigung (WorkManager)", fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ScheduleFrequency.entries.forEach { freq ->
+                        val label = when (freq) {
+                            ScheduleFrequency.OFF -> "Aus"
+                            ScheduleFrequency.DAILY -> "Täglich"
+                            ScheduleFrequency.WEEKLY -> "Wöchentlich"
+                        }
                         OutlinedButton(onClick = { onScheduleChange(freq) }) {
                             Text(
-                                text = freq.name,
-                                color = if (scheduleFrequency == freq) EmeraldSafe else Color(0xFF94A3B8)
+                                text = label,
+                                color = if (scheduleFrequency == freq) EmeraldSafe else Color(0xFF94A3B8),
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -1418,7 +1544,11 @@ private fun DiagnosticsAndSetupTab(
 }
 
 @Composable
-private fun HistoryTab(history: List<CleaningHistoryEntity>, totalFreedBytes: Long) {
+private fun HistoryTab(
+    history: List<CleaningHistoryEntity>,
+    totalFreedBytes: Long,
+    onClearHistory: () -> Unit
+) {
     val formatter = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMANY) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1426,37 +1556,57 @@ private fun HistoryTab(history: List<CleaningHistoryEntity>, totalFreedBytes: Lo
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(SlateSurface, RoundedCornerShape(14.dp))
                     .border(1.dp, Color(0xFF293347), RoundedCornerShape(14.dp))
-                    .padding(16.dp)
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Real freigegebener Speicher (Gesamt)", color = Color(0xFF94A3B8), style = MaterialTheme.typography.bodySmall)
-                Text(
-                    formatBytes(totalFreedBytes),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = EmeraldSafe,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Real freigegebener Speicher (Gesamt)", color = Color(0xFF94A3B8), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        formatBytes(totalFreedBytes),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = EmeraldSafe,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                if (history.isNotEmpty()) {
+                    TextButton(onClick = onClearHistory) {
+                        Text("Leeren", color = Color(0xFF94A3B8), maxLines = 1, softWrap = false)
+                    }
+                }
             }
         }
-        items(history) { item ->
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(SlateSurface, RoundedCornerShape(12.dp))
-                    .border(1.dp, Color(0xFF293347), RoundedCornerShape(12.dp))
-                    .padding(14.dp)
-            ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(formatter.format(Date(item.timestampMillis)), fontFamily = FontFamily.Monospace)
-                    Text(formatBytes(item.measuredFreedBytes), color = EmeraldSafe, fontFamily = FontFamily.Monospace)
+        if (history.isEmpty()) {
+            item {
+                Text(
+                    text = "Noch keine Bereinigungen protokolliert. Starte eine sichere Bereinigung über Übersicht oder Apps.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF94A3B8),
+                    modifier = Modifier.padding(8.dp)
+                )
+            }
+        } else {
+            items(history) { item ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SlateSurface, RoundedCornerShape(12.dp))
+                        .border(1.dp, Color(0xFF293347), RoundedCornerShape(12.dp))
+                        .padding(14.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(formatter.format(Date(item.timestampMillis)), fontFamily = FontFamily.Monospace)
+                        Text(formatBytes(item.measuredFreedBytes), color = EmeraldSafe, fontFamily = FontFamily.Monospace)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(item.summary, style = MaterialTheme.typography.bodySmall, color = Color(0xFFCBD5E1))
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(item.summary, style = MaterialTheme.typography.bodySmall, color = Color(0xFFCBD5E1))
             }
         }
     }
@@ -1671,6 +1821,15 @@ private fun DebugConsoleBox(
 private fun copyToClipboard(context: android.content.Context, text: String) {
     val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
     cm.setPrimaryClip(android.content.ClipData.newPlainText("CleanDroid Pro Debug Log", text))
+}
+
+private fun openShizukuApp(context: android.content.Context) {
+    val launchIntent = context.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+    if (launchIntent != null) {
+        context.startActivity(launchIntent)
+    } else {
+        context.startActivity(PermissionHelper.createNativeStorageManagerIntent())
+    }
 }
 
 private fun formatBytes(bytes: Long): String {

@@ -689,6 +689,12 @@ class CleanDroidViewModel(
         }
     }
 
+    fun clearHistory() {
+        viewModelScope.launch {
+            app.database.historyDao().clearHistory()
+        }
+    }
+
     fun updateSchedule(frequency: ScheduleFrequency) {
         viewModelScope.launch {
             app.settingsRepository.setScheduleFrequency(frequency)
