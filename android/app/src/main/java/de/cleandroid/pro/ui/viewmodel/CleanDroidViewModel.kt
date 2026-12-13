@@ -48,6 +48,7 @@ data class CleanDroidUiState(
     val cleaningDebugLogs: List<String> = emptyList(),
     val selectedManualFilePaths: Set<String> = emptySet(),
     val pendingManualDeletePaths: List<String>? = null,
+    val selectedAppPackages: Set<String> = emptySet(),
     val lastReport: CleaningExecutionReport? = null,
     val diagnosticChecks: List<DiagnosticCheck> = emptyList(),
     val isRunningDiagnostics: Boolean = false,
@@ -178,7 +179,8 @@ class CleanDroidViewModel(
                     isScanning = false,
                     scanResult = result,
                     selectedManualFilePaths = emptySet(),
-                    pendingManualDeletePaths = null
+                    pendingManualDeletePaths = null,
+                    selectedAppPackages = emptySet()
                 )
             }
         }
@@ -334,6 +336,7 @@ class CleanDroidViewModel(
                         isCleaning = false,
                         cleaningProgressFraction = 1f,
                         cleaningLiveFreedBytes = report.measuredFreedBytes,
+                        selectedAppPackages = emptySet(),
                         lastReport = report,
                         statusMessage = report.summary
                     )
@@ -384,6 +387,50 @@ class CleanDroidViewModel(
 
     fun dismissManualDeleteDialog() {
         _uiState.update { it.copy(pendingManualDeletePaths = null) }
+    }
+
+    fun toggleAppSelection(packageName: String) {
+        _uiState.update { state ->
+            val updated = if (packageName in state.selectedAppPackages) {
+                state.selectedAppPackages - packageName
+            } else {
+                state.selectedAppPackages + packageName
+            }
+            state.copy(selectedAppPackages = updated)
+        }
+    }
+
+    fun selectAllApps(packageNames: List<String>) {
+        _uiState.update { state ->
+            state.copy(selectedAppPackages = packageNames.toSet())
+        }
+    }
+
+    fun clearAppSelection() {
+        _uiState.update { it.copy(selectedAppPackages = emptySet()) }
+    }
+
+    fun prepareSelectedAppsCacheDryRun() {
+        val scan = _uiState.value.scanResult ?: return
+        val selectedPkgs = _uiState.value.selectedAppPackages
+        if (selectedPkgs.isEmpty()) return
+        viewModelScope.launch {
+            val rules = app.database.exclusionDao().getAllRulesSnapshot()
+            val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
+            val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
+            val chosenApps = scan.apps.filter { it.packageName in selectedPkgs && it.cacheBytes > 0L }
+            if (chosenApps.isEmpty()) return@launch
+
+            val plan = orchestrator.buildSafeDryRunPlan(
+                apps = chosenApps,
+                files = emptyList(),
+                excludedPackages = excludedPkgs,
+                excludedPaths = excludedPaths,
+                includeAppCaches = true,
+                minCacheBytesOverride = 1L
+            )
+            _uiState.update { it.copy(pendingDryRunPlan = plan) }
+        }
     }
 
     fun confirmAndDeleteSelectedFiles() {

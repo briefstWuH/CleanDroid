@@ -70,7 +70,8 @@ class CleaningOrchestrator(
         files: List<ScannedFileItem>,
         excludedPackages: Set<String>,
         excludedPaths: Set<String>,
-        includeAppCaches: Boolean = true
+        includeAppCaches: Boolean = true,
+        minCacheBytesOverride: Long? = null
     ): DryRunPlan {
         val actions = mutableListOf<DryRunAction>()
         val skipped = mutableListOf<DryRunAction>()
@@ -80,7 +81,8 @@ class CleaningOrchestrator(
         if (includeAppCaches) {
             val sortedByCache = apps.sortedByDescending { it.cacheBytes }
             for (app in sortedByCache) {
-                val minThreshold = if (app.isSystemApp) MIN_SYSTEM_APP_CACHE_BYTES else MIN_USER_APP_CACHE_BYTES
+                val minThreshold = minCacheBytesOverride
+                    ?: if (app.isSystemApp) MIN_SYSTEM_APP_CACHE_BYTES else MIN_USER_APP_CACHE_BYTES
                 if (app.cacheBytes < minThreshold) continue
                 val validation = ShellCommandValidator.validatePackageForCacheClear(
                     packageName = app.packageName,
@@ -201,6 +203,7 @@ class CleaningOrchestrator(
         var trimmedCachesGlobally = false
         var lastDetail = "Starte sichere Bereinigung…"
         val total = plan.actions.size
+        val totalShizukuActions = plan.actions.count { it.method == CleaningMethod.SHIZUKU_CACHE_ONLY }
 
         plan.actions.forEachIndexed { index, action ->
             coroutineContext.ensureActive()
@@ -252,10 +255,11 @@ class CleaningOrchestrator(
                             if (isTimeout) consecutiveTimeouts++ else consecutiveTimeouts = 0
                             if (isServiceDead || isTimeout) consecutiveShizukuFailures++
 
-                            // If Android's per-app `pm clear --cache-only` observer hangs twice in a row,
-                            // switch immediately to safe `cmd package trim-caches` (only when no exclusions or work profile exist),
-                            // or trip the circuit-breaker to native Android dialogs so we never stall for minutes.
-                            if (consecutiveTimeouts >= 2) {
+                            // If Android's per-app `pm clear --cache-only` observer hangs twice in a row
+                            // (or on a single-app selection), switch to safe `cmd package trim-caches`
+                            // (only when no exclusions or work profile exist), or trip the circuit-breaker
+                            // to native Android dialogs so we never stall for minutes.
+                            if (consecutiveTimeouts >= 2 || (consecutiveTimeouts >= 1 && totalShizukuActions == 1)) {
                                 val canSafelyTrimAllCaches = excludedPackages.isEmpty() && managedProfilePackages.isEmpty()
                                 if (canSafelyTrimAllCaches) {
                                     onDetailedProgress?.invoke(

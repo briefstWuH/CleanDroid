@@ -51,6 +51,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,7 +68,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
-import de.cleandroid.pro.domain.model.AppStorageInfo
 import de.cleandroid.pro.domain.model.CleaningMethod
 import de.cleandroid.pro.domain.model.DiagnosticCheck
 import de.cleandroid.pro.domain.model.DryRunPlan
@@ -171,8 +171,14 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     onRequestManualDelete = { viewModel.requestManualDeleteDryRun() }
                 )
                 1 -> AppsTab(
-                    apps = uiState.scanResult?.apps.orEmpty(),
-                    onExcludePackage = { pkg, name -> viewModel.addExclusion(pkg, "PACKAGE", name) }
+                    uiState = uiState,
+                    onToggleApp = { viewModel.toggleAppSelection(it) },
+                    onSelectAllApps = { viewModel.selectAllApps(it) },
+                    onClearAppSelection = { viewModel.clearAppSelection() },
+                    onCleanSelectedApps = { viewModel.prepareSelectedAppsCacheDryRun() },
+                    onCancelCleaning = { viewModel.cancelCleaning() },
+                    onExcludePackage = { pkg, name -> viewModel.addExclusion(pkg, "PACKAGE", name) },
+                    onRemoveExclusion = { pkg -> viewModel.removeExclusion(pkg) }
                 )
                 2 -> DiagnosticsAndSetupTab(
                     checks = uiState.diagnosticChecks,
@@ -731,57 +737,400 @@ private fun DashboardTab(
 
 @Composable
 private fun AppsTab(
-    apps: List<AppStorageInfo>,
-    onExcludePackage: (String, String) -> Unit
+    uiState: CleanDroidUiState,
+    onToggleApp: (String) -> Unit,
+    onSelectAllApps: (List<String>) -> Unit,
+    onClearAppSelection: () -> Unit,
+    onCleanSelectedApps: () -> Unit,
+    onCancelCleaning: () -> Unit,
+    onExcludePackage: (String, String) -> Unit,
+    onRemoveExclusion: (String) -> Unit
 ) {
     val context = LocalContext.current
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        items(apps.take(60)) { app ->
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(SlateSurface, RoundedCornerShape(12.dp))
-                    .border(1.dp, Color(0xFF293347), RoundedCornerShape(12.dp))
-                    .padding(14.dp)
-            ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(Modifier.weight(1f)) {
-                        Text(app.appName, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "${app.packageName}${if (app.isWorkProfileOrManaged) " · Arbeitsprofil geschützt" else ""}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF94A3B8)
-                        )
-                    }
-                    Text(
-                        formatBytes(app.totalBytes),
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Cache: ${formatBytes(app.cacheBytes)} · Daten: ${formatBytes(app.dataBytes)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SkyAccent,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = {
-                            context.startActivity(PermissionHelper.createNativeAppDetailsIntent(app.packageName))
-                        }) {
-                            Text("Android-Dialog")
-                        }
-                        if (!app.isExcluded && !app.isWorkProfileOrManaged) {
-                            TextButton(onClick = { onExcludePackage(app.packageName, app.appName) }) {
-                                Text("Ausschließen", color = AmberReview)
+    var sortByCache by remember { mutableStateOf(true) }
+    val rawApps = uiState.scanResult?.apps.orEmpty()
+    val sortedApps = remember(rawApps, sortByCache) {
+        if (sortByCache) {
+            rawApps.sortedByDescending { it.cacheBytes }
+        } else {
+            rawApps.sortedByDescending { it.totalBytes }
+        }
+    }
+    val selectableApps = remember(sortedApps) {
+        sortedApps.filter { !it.isExcluded && !it.isWorkProfileOrManaged && it.cacheBytes > 0L }
+    }
+    val selectablePackages = remember(selectableApps) { selectableApps.map { it.packageName } }
+    val totalCleanableCache = remember(selectableApps) { selectableApps.sumOf { it.cacheBytes } }
+    val allSelected = selectablePackages.isNotEmpty() && selectablePackages.all { it in uiState.selectedAppPackages }
+
+    val selectedApps = sortedApps.filter { it.packageName in uiState.selectedAppPackages }
+    val selectedCount = selectedApps.size
+    val selectedCacheBytes = selectedApps.sumOf { it.cacheBytes }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                top = 16.dp,
+                end = 16.dp,
+                bottom = if (selectedCount > 0) 96.dp else 16.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (uiState.isCleaning) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SlateSurface, RoundedCornerShape(14.dp))
+                            .border(1.dp, Color(0xFF293347), RoundedCornerShape(14.dp))
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = SkyAccent
+                                )
+                                Text(
+                                    text = uiState.cleaningStatusText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(onClick = onCancelCleaning) {
+                                Text("Abbrechen", color = CrimsonBlocked, maxLines = 1, softWrap = false)
                             }
                         }
+                        Spacer(Modifier.height(8.dp))
+                        if (uiState.cleaningCompletedCount == 0) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = SkyAccent,
+                                trackColor = Color(0xFF1B2230)
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { uiState.cleaningProgressFraction },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = SkyAccent,
+                                trackColor = Color(0xFF1B2230)
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Laufzeit: ${uiState.cleaningElapsedSeconds} s · Freigegeben: ${formatBytes(uiState.cleaningLiveFreedBytes)} · OK: ${uiState.cleaningSucceededCount}/${uiState.cleaningTotalCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = EmeraldSafe
+                        )
+                    }
+                }
+            }
+
+            val appsStatusMsg = uiState.statusMessage
+            if (!uiState.isCleaning && !appsStatusMsg.isNullOrBlank()) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF0E2419), RoundedCornerShape(14.dp))
+                            .border(1.dp, EmeraldSafe.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = "Bereinigungsbericht",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = EmeraldSafe,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = appsStatusMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFE2E8F0)
+                        )
+                    }
+                }
+            }
+
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SlateSurface, RoundedCornerShape(14.dp))
+                        .border(1.dp, Color(0xFF293347), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Apps (${sortedApps.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Bereinigbarer Cache: ${formatBytes(totalCleanableCache)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = SkyAccent
+                            )
+                        }
+                        if (selectablePackages.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    if (allSelected) onClearAppSelection()
+                                    else onSelectAllApps(selectablePackages)
+                                },
+                                enabled = !uiState.isCleaning && !uiState.isScanning
+                            ) {
+                                Text(
+                                    text = if (allSelected) "Keine wählen" else "Alle anhaken (${selectablePackages.size})",
+                                    color = EmeraldSafe,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { sortByCache = true },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Nach Cache",
+                                color = if (sortByCache) SkyAccent else Color(0xFF94A3B8),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { sortByCache = false },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Nach Gesamtgröße",
+                                color = if (!sortByCache) SkyAccent else Color(0xFF94A3B8),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(sortedApps, key = { it.packageName }) { app ->
+                val canSelect = !app.isExcluded && !app.isWorkProfileOrManaged && app.cacheBytes > 0L
+                val isChecked = app.packageName in uiState.selectedAppPackages
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            if (isChecked) Color(0xFF132620) else SlateSurface,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (isChecked) EmeraldSafe.copy(alpha = 0.65f) else Color(0xFF293347),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .clickable(enabled = canSelect && !uiState.isCleaning) {
+                            onToggleApp(app.packageName)
+                        }
+                        .padding(start = 6.dp, end = 14.dp, top = 10.dp, bottom = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = isChecked,
+                            onCheckedChange = if (canSelect && !uiState.isCleaning) {
+                                { onToggleApp(app.packageName) }
+                            } else null,
+                            enabled = canSelect && !uiState.isCleaning,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = EmeraldSafe,
+                                uncheckedColor = Color(0xFF64748B),
+                                checkmarkColor = Color(0xFF052E16)
+                            )
+                        )
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = app.appName,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = app.packageName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF94A3B8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = formatBytes(app.totalBytes),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+
+                    Text(
+                        text = "Cache: ${formatBytes(app.cacheBytes)} · Daten: ${formatBytes(app.dataBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SkyAccent,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 48.dp, top = 2.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 48.dp, top = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = when {
+                                app.isWorkProfileOrManaged -> "Arbeitsprofil geschützt"
+                                app.isExcluded -> "Ausgeschlossen"
+                                else -> ""
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberReview,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    context.startActivity(PermissionHelper.createNativeAppDetailsIntent(app.packageName))
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Android-Dialog",
+                                    color = SkyAccent,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            if (!app.isWorkProfileOrManaged) {
+                                if (app.isExcluded) {
+                                    TextButton(
+                                        onClick = { onRemoveExclusion(app.packageName) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "Freigeben",
+                                            color = EmeraldSafe,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                } else {
+                                    TextButton(
+                                        onClick = { onExcludePackage(app.packageName, app.appName) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "Ausschließen",
+                                            color = AmberReview,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (selectedCount > 0 && !uiState.isCleaning) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .background(Color(0xFF0E2419), RoundedCornerShape(14.dp))
+                    .border(1.dp, EmeraldSafe.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "$selectedCount Apps · ${formatBytes(selectedCacheBytes)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFDCFCE7),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Nur App-Cache (Dry-Run)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF86EFAC),
+                        maxLines = 1
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onClearAppSelection) {
+                        Text("Leeren", color = Color(0xFFCBD5E1), maxLines = 1, softWrap = false)
+                    }
+                    Button(
+                        onClick = onCleanSelectedApps,
+                        enabled = !uiState.isScanning,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = EmeraldSafe,
+                            contentColor = Color(0xFF052E16)
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Outlined.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text("Cache löschen", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
             }
