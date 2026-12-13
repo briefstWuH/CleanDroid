@@ -64,6 +64,9 @@ interface ExclusionRuleDao {
 
     @Query("DELETE FROM exclusion_rules WHERE targetValue = :targetValue")
     suspend fun deleteByTarget(targetValue: String)
+
+    @Query("DELETE FROM exclusion_rules")
+    suspend fun deleteAll()
 }
 
 @Database(

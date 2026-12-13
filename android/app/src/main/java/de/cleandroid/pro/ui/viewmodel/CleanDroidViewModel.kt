@@ -682,6 +682,13 @@ class CleanDroidViewModel(
         }
     }
 
+    fun clearAllExclusions() {
+        viewModelScope.launch {
+            app.database.exclusionDao().deleteAll()
+            startFullScan()
+        }
+    }
+
     fun updateSchedule(frequency: ScheduleFrequency) {
         viewModelScope.launch {
             app.settingsRepository.setScheduleFrequency(frequency)

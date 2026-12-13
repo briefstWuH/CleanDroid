@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
+import de.cleandroid.pro.data.local.ExclusionRuleEntity
 import de.cleandroid.pro.domain.model.CleaningMethod
 import de.cleandroid.pro.domain.model.DiagnosticCheck
 import de.cleandroid.pro.domain.model.DryRunPlan
@@ -94,6 +95,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
     val history by viewModel.history.collectAsStateWithLifecycle()
     val totalFreed by viewModel.totalFreedBytes.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val exclusions by viewModel.exclusions.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
 
@@ -174,6 +176,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 1 -> AppsTab(
                     uiState = uiState,
                     shizukuState = shizukuState,
+                    exclusions = exclusions,
                     onToggleApp = { viewModel.toggleAppSelection(it) },
                     onSelectAllApps = { viewModel.selectAllApps(it) },
                     onClearAppSelection = { viewModel.clearAppSelection() },
@@ -181,7 +184,8 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     onRequestGlobalTrim = { viewModel.requestGlobalTrimDryRun() },
                     onCancelCleaning = { viewModel.cancelCleaning() },
                     onExcludePackage = { pkg, name -> viewModel.addExclusion(pkg, "PACKAGE", name) },
-                    onRemoveExclusion = { pkg -> viewModel.removeExclusion(pkg) }
+                    onRemoveExclusion = { pkg -> viewModel.removeExclusion(pkg) },
+                    onClearAllExclusions = { viewModel.clearAllExclusions() }
                 )
                 2 -> DiagnosticsAndSetupTab(
                     checks = uiState.diagnosticChecks,
@@ -200,9 +204,12 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
         }
     }
 
+    val excludedPackageCount = exclusions.count { it.ruleType == "PACKAGE" }
+
     uiState.pendingDryRunPlan?.let { plan ->
         DryRunReviewDialog(
             plan = plan,
+            excludedPackageCount = excludedPackageCount,
             onDismiss = { viewModel.dismissDryRun() },
             onConfirm = { viewModel.confirmAndExecuteDryRun() }
         )
@@ -224,9 +231,8 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
         )
     }
     if (uiState.pendingGlobalTrimConfirm) {
-        val excludedCount = uiState.scanResult?.apps?.count { it.isExcluded } ?: 0
         GlobalTrimConfirmDialog(
-            excludedCount = excludedCount,
+            excludedCount = excludedPackageCount,
             onDismiss = { viewModel.dismissGlobalTrimDialog() },
             onConfirm = { viewModel.confirmAndExecuteGlobalTrim() }
         )
@@ -761,6 +767,7 @@ private fun DashboardTab(
 private fun AppsTab(
     uiState: CleanDroidUiState,
     shizukuState: ShizukuConnectionState,
+    exclusions: List<ExclusionRuleEntity>,
     onToggleApp: (String) -> Unit,
     onSelectAllApps: (List<String>) -> Unit,
     onClearAppSelection: () -> Unit,
@@ -768,7 +775,8 @@ private fun AppsTab(
     onRequestGlobalTrim: () -> Unit,
     onCancelCleaning: () -> Unit,
     onExcludePackage: (String, String) -> Unit,
-    onRemoveExclusion: (String) -> Unit
+    onRemoveExclusion: (String) -> Unit,
+    onClearAllExclusions: () -> Unit
 ) {
     val context = LocalContext.current
     var sortByCache by remember { mutableStateOf(true) }
@@ -923,7 +931,69 @@ private fun AppsTab(
                 }
             }
 
+            if (exclusions.isNotEmpty()) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF271D0E), RoundedCornerShape(14.dp))
+                            .border(1.dp, AmberReview.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Ausschlussliste (${exclusions.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = AmberReview,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            TextButton(
+                                onClick = onClearAllExclusions,
+                                enabled = !uiState.isCleaning,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Alle freigeben", color = EmeraldSafe, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                            }
+                        }
+                        Text(
+                            text = "Solange Ausschlüsse aktiv sind, wird automatisches globales Shizuku-Trimming zum Schutz pausiert.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFDE68A)
+                        )
+                        exclusions.forEach { rule ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "• ${rule.displayLabel}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFE2E8F0),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { onRemoveExclusion(rule.targetValue) },
+                                    enabled = !uiState.isCleaning,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Freigeben", color = SkyAccent, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
+                val hasWorkProfile = rawApps.any { it.isWorkProfileOrManaged }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -966,6 +1036,22 @@ private fun AppsTab(
                                     softWrap = false
                                 )
                             }
+                        }
+                    }
+
+                    if (shizukuState == ShizukuConnectionState.CONNECTED_READY && !hasWorkProfile && totalCleanableCache > 0L) {
+                        Button(
+                            onClick = onRequestGlobalTrim,
+                            enabled = !uiState.isCleaning && !uiState.isScanning,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = EmeraldSafe,
+                                contentColor = Color(0xFF052E16)
+                            )
+                        ) {
+                            Icon(Icons.Outlined.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Alle App-Caches via Shizuku trimmen", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                     }
 
@@ -1379,6 +1465,7 @@ private fun HistoryTab(history: List<CleaningHistoryEntity>, totalFreedBytes: Lo
 @Composable
 private fun DryRunReviewDialog(
     plan: DryRunPlan,
+    excludedPackageCount: Int,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -1405,6 +1492,13 @@ private fun DryRunReviewDialog(
                         text = "• ${act.targetLabel} (${act.method.name})${act.exactCommand?.let { "\n  $it" } ?: ""}",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace
+                    )
+                }
+                if (excludedPackageCount > 0 && plan.actions.any { it.method == CleaningMethod.SHIZUKU_CACHE_ONLY }) {
+                    Text(
+                        "Hinweis: $excludedPackageCount aktive App-Ausschlüsse. Falls Android 17 den Einzel-Befehl blockiert, pausiert der Schutz das automatische System-Trimming.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmberReview
                     )
                 }
                 if (plan.actions.any { it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }) {
