@@ -30,6 +30,15 @@ interface StorageMeter {
     fun availableBytes(): Long
 }
 
+data class CleaningStepUpdate(
+    val completed: Int,
+    val total: Int,
+    val currentLabel: String,
+    val succeeded: Int,
+    val failed: Int,
+    val lastDetail: String
+)
+
 /**
  * Orchestrates mandatory Dry-Run planning and verified cleaning execution.
  *
@@ -45,6 +54,11 @@ class CleaningOrchestrator(
     private val allowedStorageRoot: File
 ) {
 
+    companion object {
+        private const val MIN_USER_APP_CACHE_BYTES = 256L * 1024L
+        private const val MIN_SYSTEM_APP_CACHE_BYTES = 5L * 1024L * 1024L
+    }
+
     fun buildSafeDryRunPlan(
         apps: List<AppStorageInfo>,
         files: List<ScannedFileItem>,
@@ -58,8 +72,10 @@ class CleaningOrchestrator(
         val managedPackages = apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
 
         if (includeAppCaches) {
-            for (app in apps) {
-                if (app.cacheBytes <= 0L) continue
+            val sortedByCache = apps.sortedByDescending { it.cacheBytes }
+            for (app in sortedByCache) {
+                val minThreshold = if (app.isSystemApp) MIN_SYSTEM_APP_CACHE_BYTES else MIN_USER_APP_CACHE_BYTES
+                if (app.cacheBytes < minThreshold) continue
                 val validation = ShellCommandValidator.validatePackageForCacheClear(
                     packageName = app.packageName,
                     excludedPackages = excludedPackages,
@@ -160,7 +176,8 @@ class CleaningOrchestrator(
         excludedPackages: Set<String>,
         excludedPaths: Set<String>,
         managedProfilePackages: Set<String>,
-        onStepProgress: ((completed: Int, total: Int, currentLabel: String) -> Unit)? = null
+        onStepProgress: ((completed: Int, total: Int, currentLabel: String) -> Unit)? = null,
+        onDetailedProgress: ((CleaningStepUpdate) -> Unit)? = null
     ): CleaningExecutionReport = withContext(Dispatchers.IO) {
         require(plan.dryRunReviewed) {
             "Sicherheitsabbruch: Dry-Run muss vor jeder Bereinigung explizit bestätigt werden."
@@ -172,26 +189,58 @@ class CleaningOrchestrator(
         val fallbackPackages = mutableListOf<String>()
         var succeeded = 0
         var failed = 0
+        var consecutiveShizukuFailures = 0
+        var shizukuCircuitBroken = false
+        var lastDetail = "Starte sichere Bereinigung…"
         val total = plan.actions.size
 
         plan.actions.forEachIndexed { index, action ->
             coroutineContext.ensureActive()
-            onStepProgress?.invoke(index, total, action.targetLabel)
+            onStepProgress?.invoke(index + 1, total, action.targetLabel)
+            onDetailedProgress?.invoke(
+                CleaningStepUpdate(
+                    completed = index,
+                    total = total,
+                    currentLabel = action.targetLabel,
+                    succeeded = succeeded,
+                    failed = failed,
+                    lastDetail = lastDetail
+                )
+            )
 
             when (action.method) {
                 CleaningMethod.SHIZUKU_CACHE_ONLY -> {
-                    val (ok, output) = cacheGateway.clearAppCacheOnly(
-                        packageName = action.targetPathOrPackage,
-                        excludedPackages = excludedPackages,
-                        managedProfilePackages = managedProfilePackages
-                    )
-                    if (ok) {
-                        succeeded++
-                        logs.add("OK [Shizuku --cache-only]: ${action.targetPathOrPackage} ($output)")
-                    } else {
+                    if (shizukuCircuitBroken) {
                         failed++
                         fallbackPackages.add(action.targetPathOrPackage)
-                        logs.add("FALLBACK: ${action.targetPathOrPackage} -> $output")
+                        lastDetail = "${action.targetLabel}: Nativer Fallback (Shizuku-Dienst unterbrochen)"
+                        logs.add("FALLBACK [Circuit-Breaker]: ${action.targetPathOrPackage}")
+                    } else {
+                        val (ok, output) = cacheGateway.clearAppCacheOnly(
+                            packageName = action.targetPathOrPackage,
+                            excludedPackages = excludedPackages,
+                            managedProfilePackages = managedProfilePackages
+                        )
+                        if (ok) {
+                            succeeded++
+                            consecutiveShizukuFailures = 0
+                            lastDetail = "${action.targetLabel}: Cache bereinigt"
+                            logs.add("OK [Shizuku --cache-only]: ${action.targetPathOrPackage} ($output)")
+                        } else {
+                            failed++
+                            fallbackPackages.add(action.targetPathOrPackage)
+                            lastDetail = "${action.targetLabel}: $output"
+                            logs.add("FALLBACK: ${action.targetPathOrPackage} -> $output")
+                            if (output.contains("UserService nicht erreichbar") ||
+                                output.contains("BINDER_ERROR")
+                            ) {
+                                consecutiveShizukuFailures++
+                                if (consecutiveShizukuFailures >= 2) {
+                                    shizukuCircuitBroken = true
+                                    logs.add("HINWEIS: Shizuku UserService nicht erreichbar – verbleibende Apps auf nativen Fallback umgeleitet.")
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -207,19 +256,23 @@ class CleaningOrchestrator(
                     if (verdict.autoCleanAllowed && !verdict.isProtected && safeHandle) {
                         if (file.delete()) {
                             succeeded++
+                            lastDetail = "${file.name}: Sicher entfernt"
                             logs.add("OK [Datei entfernt]: ${file.name}")
                         } else {
                             failed++
+                            lastDetail = "${file.name}: Nicht löschbar"
                             logs.add("FEHLER [Nicht löschbar]: ${file.absolutePath}")
                         }
                     } else {
                         failed++
+                        lastDetail = "${file.name}: Durch Sicherheitsprüfung blockiert"
                         logs.add("BLOCKIERT [Sicherheitsprüfung]: ${file.absolutePath} (${verdict.reason})")
                     }
                 }
 
                 CleaningMethod.NATIVE_ANDROID_FALLBACK -> {
                     fallbackPackages.add(action.targetPathOrPackage)
+                    lastDetail = "${action.targetLabel}: Nativer Dialog"
                     logs.add("NATIVER DIALOG: ${action.targetPathOrPackage}")
                 }
 
@@ -227,6 +280,17 @@ class CleaningOrchestrator(
                     logs.add("ÜBERSPRUNGEN: ${action.targetPathOrPackage}")
                 }
             }
+
+            onDetailedProgress?.invoke(
+                CleaningStepUpdate(
+                    completed = index + 1,
+                    total = total,
+                    currentLabel = action.targetLabel,
+                    succeeded = succeeded,
+                    failed = failed,
+                    lastDetail = lastDetail
+                )
+            )
         }
 
         val afterAvailable = storageMeter.availableBytes()

@@ -20,6 +20,8 @@ import de.cleandroid.pro.domain.model.ShizukuConnectionState
 import de.cleandroid.pro.domain.scanner.ScanProgress
 import de.cleandroid.pro.util.PermissionHelper
 import de.cleandroid.pro.worker.ScheduledCleanWorker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +37,12 @@ data class CleanDroidUiState(
     val pendingDryRunPlan: DryRunPlan? = null,
     val isCleaning: Boolean = false,
     val cleaningStatusText: String = "",
+    val cleaningProgressFraction: Float = 0f,
+    val cleaningCompletedCount: Int = 0,
+    val cleaningTotalCount: Int = 0,
+    val cleaningSucceededCount: Int = 0,
+    val cleaningFailedCount: Int = 0,
+    val cleaningLastDetail: String = "",
     val lastReport: CleaningExecutionReport? = null,
     val diagnosticChecks: List<DiagnosticCheck> = emptyList(),
     val isRunningDiagnostics: Boolean = false,
@@ -47,6 +55,8 @@ class CleanDroidViewModel(
 
     private val _uiState = MutableStateFlow(CleanDroidUiState())
     val uiState: StateFlow<CleanDroidUiState> = _uiState.asStateFlow()
+
+    private var cleaningJob: Job? = null
 
     val shizukuState: StateFlow<ShizukuConnectionState> = app.shizukuBridge.connectionState
 
@@ -94,8 +104,7 @@ class CleanDroidViewModel(
             _uiState.update {
                 it.copy(
                     isScanning = true,
-                    scanProgress = ScanProgress("Starte Speicheranalyse…", 0.02f),
-                    statusMessage = null
+                    scanProgress = ScanProgress("Starte Speicheranalyse…", 0.02f)
                 )
             }
             val currentExclusions = app.database.exclusionDao().getAllRulesSnapshot()
@@ -139,15 +148,35 @@ class CleanDroidViewModel(
         _uiState.update { it.copy(pendingDryRunPlan = null) }
     }
 
+    fun cancelCleaning() {
+        cleaningJob?.cancel()
+        cleaningJob = null
+        _uiState.update {
+            it.copy(
+                isCleaning = false,
+                statusMessage = "Bereinigung durch Benutzer abgebrochen (${it.cleaningSucceededCount} bereits bereinigt)."
+            )
+        }
+        startFullScan()
+    }
+
     fun confirmAndExecuteDryRun() {
         val plan = _uiState.value.pendingDryRunPlan ?: return
         val scan = _uiState.value.scanResult ?: return
-        viewModelScope.launch {
+        cleaningJob?.cancel()
+        cleaningJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     pendingDryRunPlan = null,
                     isCleaning = true,
-                    cleaningStatusText = "Dry-Run bestätigt – sichere Bereinigung läuft…"
+                    cleaningProgressFraction = 0f,
+                    cleaningCompletedCount = 0,
+                    cleaningTotalCount = plan.actions.size,
+                    cleaningSucceededCount = 0,
+                    cleaningFailedCount = 0,
+                    cleaningStatusText = "Verbinde Shizuku UserService…",
+                    cleaningLastDetail = "Starte Dry-Run-Ausführung (${plan.actions.size} Elemente)…",
+                    statusMessage = null
                 )
             }
             val rules = app.database.exclusionDao().getAllRulesSnapshot()
@@ -155,43 +184,66 @@ class CleanDroidViewModel(
             val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
             val managedPkgs = scan.apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
 
-            val report = orchestrator.executeReviewedPlan(
-                plan = plan.copy(dryRunReviewed = true),
-                excludedPackages = excludedPkgs,
-                excludedPaths = excludedPaths,
-                managedProfilePackages = managedPkgs,
-                onStepProgress = { done, total, label ->
-                    _uiState.update {
-                        it.copy(cleaningStatusText = "Bereinige ($done/$total): $label")
+            try {
+                val report = orchestrator.executeReviewedPlan(
+                    plan = plan.copy(dryRunReviewed = true),
+                    excludedPackages = excludedPkgs,
+                    excludedPaths = excludedPaths,
+                    managedProfilePackages = managedPkgs,
+                    onDetailedProgress = { update ->
+                        val fraction = if (update.total > 0) {
+                            (update.completed.toFloat() / update.total.toFloat()).coerceIn(0f, 1f)
+                        } else 1f
+                        _uiState.update {
+                            it.copy(
+                                cleaningProgressFraction = fraction,
+                                cleaningCompletedCount = update.completed,
+                                cleaningTotalCount = update.total,
+                                cleaningSucceededCount = update.succeeded,
+                                cleaningFailedCount = update.failed,
+                                cleaningStatusText = "Bereinige (${update.completed}/${update.total}): ${update.currentLabel}",
+                                cleaningLastDetail = update.lastDetail
+                            )
+                        }
                     }
+                )
+
+                app.database.historyDao().insert(
+                    CleaningHistoryEntity(
+                        timestampMillis = report.finishedAtMillis,
+                        triggerSource = "MANUAL_ONE_CLICK",
+                        measuredFreedBytes = report.measuredFreedBytes,
+                        estimatedFreedBytes = report.estimatedFreedBytes,
+                        itemsCleanedCount = report.succeededCount,
+                        shizukuUsed = plan.usesShizuku,
+                        dryRunVerified = true,
+                        summary = report.summary
+                    )
+                )
+
+                if (settings.value.notificationsEnabled && PermissionHelper.hasNotificationPermission(app)) {
+                    ScheduledCleanWorker.postCompletionNotification(app, report.measuredFreedBytes, report.succeededCount)
                 }
-            )
 
-            app.database.historyDao().insert(
-                CleaningHistoryEntity(
-                    timestampMillis = report.finishedAtMillis,
-                    triggerSource = "MANUAL_ONE_CLICK",
-                    measuredFreedBytes = report.measuredFreedBytes,
-                    estimatedFreedBytes = report.estimatedFreedBytes,
-                    itemsCleanedCount = report.succeededCount,
-                    shizukuUsed = plan.usesShizuku,
-                    dryRunVerified = true,
-                    summary = report.summary
-                )
-            )
-
-            if (settings.value.notificationsEnabled && PermissionHelper.hasNotificationPermission(app)) {
-                ScheduledCleanWorker.postCompletionNotification(app, report.measuredFreedBytes, report.succeededCount)
+                _uiState.update {
+                    it.copy(
+                        isCleaning = false,
+                        cleaningProgressFraction = 1f,
+                        lastReport = report,
+                        statusMessage = report.summary
+                    )
+                }
+                startFullScan()
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isCleaning = false) }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isCleaning = false,
+                        statusMessage = "Fehler bei der Bereinigung: ${e.message}"
+                    )
+                }
             }
-
-            _uiState.update {
-                it.copy(
-                    isCleaning = false,
-                    lastReport = report,
-                    statusMessage = report.summary
-                )
-            }
-            startFullScan()
         }
     }
 

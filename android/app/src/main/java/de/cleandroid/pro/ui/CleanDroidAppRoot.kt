@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -101,7 +102,10 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     titleContentColor = Color(0xFFF1F5F9)
                 ),
                 actions = {
-                    TextButton(onClick = { viewModel.startFullScan() }, enabled = !uiState.isScanning) {
+                    TextButton(
+                        onClick = { viewModel.startFullScan() },
+                        enabled = !uiState.isScanning && !uiState.isCleaning
+                    ) {
                         Text(if (uiState.isScanning) "Scannt…" else "Neu scannen", color = SkyAccent)
                     }
                 }
@@ -141,7 +145,8 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 0 -> DashboardTab(
                     uiState = uiState,
                     shizukuState = shizukuState,
-                    onStartDryRun = { viewModel.prepareSafeOneClickDryRun() }
+                    onStartDryRun = { viewModel.prepareSafeOneClickDryRun() },
+                    onCancelCleaning = { viewModel.cancelCleaning() }
                 )
                 1 -> AppsTab(
                     apps = uiState.scanResult?.apps.orEmpty(),
@@ -175,7 +180,8 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
 private fun DashboardTab(
     uiState: CleanDroidUiState,
     shizukuState: ShizukuConnectionState,
-    onStartDryRun: () -> Unit
+    onStartDryRun: () -> Unit,
+    onCancelCleaning: () -> Unit
 ) {
     val overview = uiState.scanResult?.storageOverview
     val animatedFraction by animateFloatAsState(
@@ -198,16 +204,101 @@ private fun DashboardTab(
                         .border(1.dp, Color(0xFF293347), RoundedCornerShape(14.dp))
                         .padding(16.dp)
                 ) {
-                    Text(
-                        text = if (uiState.isCleaning) uiState.cleaningStatusText else uiState.scanProgress.phase,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    LinearProgressIndicator(
-                        progress = { if (uiState.isCleaning) 0.65f else uiState.scanProgress.progressFraction },
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        color = SkyAccent,
-                        trackColor = Color(0xFF1B2230)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = SkyAccent
+                            )
+                            Text(
+                                text = if (uiState.isCleaning) uiState.cleaningStatusText else uiState.scanProgress.phase,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                        if (uiState.isCleaning) {
+                            TextButton(onClick = onCancelCleaning) {
+                                Text("Abbrechen", color = CrimsonBlocked)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    if (uiState.isCleaning && uiState.cleaningCompletedCount == 0) {
+                        // Indeterminate bar until first item finishes so user always sees live activity
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = SkyAccent,
+                            trackColor = Color(0xFF1B2230)
+                        )
+                    } else {
+                        val targetProgress = if (uiState.isCleaning) {
+                            uiState.cleaningProgressFraction
+                        } else {
+                            uiState.scanProgress.progressFraction
+                        }
+                        LinearProgressIndicator(
+                            progress = { targetProgress },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = SkyAccent,
+                            trackColor = Color(0xFF1B2230)
+                        )
+                    }
+
+                    if (uiState.isCleaning) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "OK: ${uiState.cleaningSucceededCount} · Übersprungen/Fallback: ${uiState.cleaningFailedCount} · ${(uiState.cleaningProgressFraction * 100).toInt()} %",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF94A3B8)
+                        )
+                        if (uiState.cleaningLastDetail.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = uiState.cleaningLastDetail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SkyAccent,
+                                maxLines = 2
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val statusMsg = uiState.statusMessage
+        if (!uiState.isCleaning && !statusMsg.isNullOrBlank()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0E2419), RoundedCornerShape(14.dp))
+                        .border(1.dp, EmeraldSafe.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                        .padding(14.dp)
+                ) {
+                    Text(
+                        text = "Bereinigungsbericht",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = EmeraldSafe,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = statusMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFE2E8F0)
                     )
                 }
             }

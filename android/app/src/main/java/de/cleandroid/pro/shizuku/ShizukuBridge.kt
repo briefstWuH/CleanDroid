@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
@@ -22,7 +24,8 @@ data class ShizukuExecutionResult(
     val success: Boolean,
     val exitCode: Int,
     val output: String,
-    val requiresNativeFallback: Boolean
+    val requiresNativeFallback: Boolean,
+    val serviceUnavailable: Boolean = false
 )
 
 /**
@@ -34,10 +37,14 @@ class ShizukuBridge(private val context: Context) {
     companion object {
         const val SHIZUKU_PERMISSION_REQUEST_CODE = 1801
         private const val SHIZUKU_MANAGER_PKG = "moe.shizuku.privileged.api"
+        private const val BIND_TIMEOUT_MS = 5_000L
+        private const val IPC_CALL_TIMEOUT_MS = 15_000L
     }
 
     private val _connectionState = MutableStateFlow(ShizukuConnectionState.BINDER_NOT_RUNNING)
     val connectionState: StateFlow<ShizukuConnectionState> = _connectionState.asStateFlow()
+
+    private val bindMutex = Mutex()
 
     @Volatile
     private var boundService: ICleanDroidShellService? = null
@@ -94,9 +101,7 @@ class ShizukuBridge(private val context: Context) {
     }
 
     fun requestPermission() {
-        if (Shizuku.pingBinder() && !Shizuku.isPreV11() && !Shizuku.shouldShowRequestPermissionRationale()) {
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-        } else if (Shizuku.pingBinder() && !Shizuku.isPreV11()) {
+        if (Shizuku.pingBinder() && !Shizuku.isPreV11()) {
             Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
         }
     }
@@ -124,18 +129,24 @@ class ShizukuBridge(private val context: Context) {
             ?: return@withContext ShizukuExecutionResult(
                 success = false,
                 exitCode = -1,
-                output = "Shizuku UserService nicht verbunden – nativer Android-Dialog als Fallback erforderlich.",
-                requiresNativeFallback = true
+                output = "Shizuku UserService nicht erreichbar – Fallback auf native Android-Dialoge.",
+                requiresNativeFallback = true,
+                serviceUnavailable = true
             )
 
-        val rawResponse = try {
-            service.clearAppCacheOnly(packageName)
-        } catch (e: Exception) {
+        val rawResponse = runIpcWithTimeout(IPC_CALL_TIMEOUT_MS) {
+            try {
+                service.clearAppCacheOnly(packageName)
+            } catch (e: Exception) {
+                boundService = null
+                "EXIT:-1|BINDER_ERROR:${e.message}"
+            }
+        } ?: run {
             boundService = null
             return@withContext ShizukuExecutionResult(
                 success = false,
-                exitCode = -1,
-                output = "Binder-Fehler: ${e.message}",
+                exitCode = 124,
+                output = "Zeitüberschreitung (15s) bei $packageName – übersprungen.",
                 requiresNativeFallback = true
             )
         }
@@ -148,22 +159,50 @@ class ShizukuBridge(private val context: Context) {
             ?: return@withContext ShizukuExecutionResult(
                 success = false,
                 exitCode = -1,
-                output = "Shizuku-Dienst nicht aktiv.",
-                requiresNativeFallback = true
+                output = "Shizuku UserService nicht verbunden.",
+                requiresNativeFallback = true,
+                serviceUnavailable = true
             )
-        val raw = try {
-            service.runDiagnosticProbe()
-        } catch (e: Exception) {
-            "EXIT:1|${e.message}"
-        }
+        val raw = runIpcWithTimeout(8_000L) {
+            try {
+                service.runDiagnosticProbe()
+            } catch (e: Exception) {
+                "EXIT:1|${e.message}"
+            }
+        } ?: "EXIT:124|TIMEOUT:Diagnose-Probe überschritt Zeitlimit"
         parseServiceResponse(raw)
     }
 
-    private suspend fun ensureBoundService(): ICleanDroidShellService? {
-        if (refreshConnectionState() != ShizukuConnectionState.CONNECTED_READY) {
-            return null
+    private suspend fun runIpcWithTimeout(timeoutMs: Long, block: () -> String): String? {
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val worker = Thread {
+                    val result = try {
+                        block()
+                    } catch (e: Exception) {
+                        "EXIT:-1|BINDER_ERROR:${e.message}"
+                    }
+                    if (cont.isActive) {
+                        cont.resume(result)
+                    }
+                }.apply {
+                    isDaemon = true
+                    name = "shizuku-ipc-call"
+                    start()
+                }
+                cont.invokeOnCancellation {
+                    worker.interrupt()
+                }
+            }
         }
-        boundService?.takeIf { it.asBinder().isBinderAlive }?.let { return it }
+    }
+
+    private suspend fun ensureBoundService(): ICleanDroidShellService? = bindMutex.withLock {
+        if (refreshConnectionState() != ShizukuConnectionState.CONNECTED_READY) {
+            boundService = null
+            return@withLock null
+        }
+        boundService?.takeIf { it.asBinder().isBinderAlive }?.let { return@withLock it }
 
         val userServiceArgs = Shizuku.UserServiceArgs(
             ComponentName(context.packageName, CleanDroidShizukuUserService::class.java.name)
@@ -173,7 +212,7 @@ class ShizukuBridge(private val context: Context) {
             .debuggable(BuildConfig.DEBUG)
             .version(BuildConfig.VERSION_CODE)
 
-        return withTimeoutOrNull(4_000L) {
+        return@withLock withTimeoutOrNull(BIND_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 val connection = object : ServiceConnection {
                     override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -206,7 +245,8 @@ class ShizukuBridge(private val context: Context) {
             success = exitCode == 0 && !unsupportedFlag,
             exitCode = exitCode,
             output = output.ifBlank { if (exitCode == 0) "Success" else "Exit $exitCode" },
-            requiresNativeFallback = exitCode != 0 || unsupportedFlag
+            requiresNativeFallback = exitCode != 0 || unsupportedFlag,
+            serviceUnavailable = exitCode == -1 && output.startsWith("BINDER_ERROR:")
         )
     }
 }
