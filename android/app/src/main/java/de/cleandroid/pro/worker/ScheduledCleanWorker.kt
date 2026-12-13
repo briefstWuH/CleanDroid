@@ -65,6 +65,11 @@ class ScheduledCleanWorker(
                     val res = shizukuBridge.clearPackageCacheOnly(packageName, excludedPackages, managedProfilePackages)
                     return res.success to res.output
                 }
+
+                override suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> {
+                    val res = shizukuBridge.trimSystemCaches(targetBytes)
+                    return res.success to res.output
+                }
             },
             storageMeter = object : StorageMeter {
                 override fun availableBytes(): Long = scanner.measureAvailableDataBytes()

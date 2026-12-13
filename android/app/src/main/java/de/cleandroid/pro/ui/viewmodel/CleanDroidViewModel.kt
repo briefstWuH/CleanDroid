@@ -43,6 +43,7 @@ data class CleanDroidUiState(
     val cleaningSucceededCount: Int = 0,
     val cleaningFailedCount: Int = 0,
     val cleaningLastDetail: String = "",
+    val cleaningDebugLogs: List<String> = emptyList(),
     val lastReport: CleaningExecutionReport? = null,
     val diagnosticChecks: List<DiagnosticCheck> = emptyList(),
     val isRunningDiagnostics: Boolean = false,
@@ -86,6 +87,11 @@ class CleanDroidViewModel(
                 val res = app.shizukuBridge.clearPackageCacheOnly(packageName, excludedPackages, managedProfilePackages)
                 return res.success to res.output
             }
+
+            override suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> {
+                val res = app.shizukuBridge.trimSystemCaches(targetBytes)
+                return res.success to res.output
+            }
         },
         storageMeter = object : StorageMeter {
             override fun availableBytes(): Long = app.scannerEngine.measureAvailableDataBytes()
@@ -96,6 +102,47 @@ class CleanDroidViewModel(
     init {
         startFullScan()
         runDiagnostics()
+    }
+
+    private fun timestamped(line: String): String {
+        val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+        return "[$ts] $line"
+    }
+
+    private fun appendDebugLog(line: String) {
+        val entry = timestamped(line)
+        _uiState.update { state ->
+            state.copy(cleaningDebugLogs = (state.cleaningDebugLogs + entry).takeLast(120))
+        }
+    }
+
+    fun buildFullDebugReport(): String {
+        val state = _uiState.value
+        val sb = StringBuilder()
+        sb.appendLine("=== CleanDroid Pro Debug Report ===")
+        sb.appendLine("App: v${de.cleandroid.pro.BuildConfig.VERSION_NAME} (code=${de.cleandroid.pro.BuildConfig.VERSION_CODE}, debug=${de.cleandroid.pro.BuildConfig.DEBUG})")
+        sb.appendLine("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
+        sb.appendLine("Shizuku: ${shizukuState.value.name} · Bind: ${app.shizukuBridge.lastBindDebugInfo}")
+        sb.appendLine("Status: isCleaning=${state.isCleaning} · ${state.cleaningCompletedCount}/${state.cleaningTotalCount} · OK=${state.cleaningSucceededCount} · Fail/Fallback=${state.cleaningFailedCount}")
+        if (!state.statusMessage.isNullOrBlank()) {
+            sb.appendLine("Ergebnis: ${state.statusMessage}")
+        }
+        sb.appendLine()
+        sb.appendLine("--- Diagnose ---")
+        state.diagnosticChecks.forEach { chk ->
+            sb.appendLine("[${if (chk.passed) "OK" else "FAIL"}] ${chk.title}: ${chk.detail}")
+        }
+        sb.appendLine()
+        sb.appendLine("--- Live-Protokoll (${state.cleaningDebugLogs.size} Zeilen) ---")
+        state.cleaningDebugLogs.forEach { sb.appendLine(it) }
+        state.lastReport?.logs?.take(40)?.let { reportLogs ->
+            if (reportLogs.isNotEmpty()) {
+                sb.appendLine()
+                sb.appendLine("--- Orchestrator-Log (Top 40) ---")
+                reportLogs.forEach { sb.appendLine(it) }
+            }
+        }
+        return sb.toString()
     }
 
     fun startFullScan() {
@@ -151,6 +198,7 @@ class CleanDroidViewModel(
     fun cancelCleaning() {
         cleaningJob?.cancel()
         cleaningJob = null
+        appendDebugLog("Abbruch durch Benutzer angefordert (OK=${_uiState.value.cleaningSucceededCount}, Fail=${_uiState.value.cleaningFailedCount})")
         _uiState.update {
             it.copy(
                 isCleaning = false,
@@ -165,6 +213,17 @@ class CleanDroidViewModel(
         val scan = _uiState.value.scanResult ?: return
         cleaningJob?.cancel()
         cleaningJob = viewModelScope.launch {
+            val rules = app.database.exclusionDao().getAllRulesSnapshot()
+            val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
+            val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
+            val managedPkgs = scan.apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
+
+            val headerLogs = listOf(
+                timestamped("START v${de.cleandroid.pro.BuildConfig.VERSION_NAME}(code=${de.cleandroid.pro.BuildConfig.VERSION_CODE}) · Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})"),
+                timestamped("Plan: ${plan.actions.size} Aktionen, ${plan.skippedItems.size} geschützt · Shizuku=${shizukuState.value.name} · Excl=${excludedPkgs.size} · Work=${managedPkgs.size}"),
+                timestamped("Shizuku-Bind: ${app.shizukuBridge.lastBindDebugInfo}")
+            )
+
             _uiState.update {
                 it.copy(
                     pendingDryRunPlan = null,
@@ -176,15 +235,13 @@ class CleanDroidViewModel(
                     cleaningFailedCount = 0,
                     cleaningStatusText = "Verbinde Shizuku UserService…",
                     cleaningLastDetail = "Starte Dry-Run-Ausführung (${plan.actions.size} Elemente)…",
+                    cleaningDebugLogs = headerLogs,
                     statusMessage = null
                 )
             }
-            val rules = app.database.exclusionDao().getAllRulesSnapshot()
-            val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
-            val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
-            val managedPkgs = scan.apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
 
             try {
+                var lastLoggedDetail = ""
                 val report = orchestrator.executeReviewedPlan(
                     plan = plan.copy(dryRunReviewed = true),
                     excludedPackages = excludedPkgs,
@@ -194,19 +251,34 @@ class CleanDroidViewModel(
                         val fraction = if (update.total > 0) {
                             (update.completed.toFloat() / update.total.toFloat()).coerceIn(0f, 1f)
                         } else 1f
-                        _uiState.update {
-                            it.copy(
+                        val newLogLine = when {
+                            !update.debugEntry.isNullOrBlank() -> timestamped(update.debugEntry)
+                            update.lastDetail.isNotBlank() && update.lastDetail != lastLoggedDetail -> {
+                                lastLoggedDetail = update.lastDetail
+                                timestamped("[${update.completed}/${update.total}] ${update.lastDetail} | ${app.shizukuBridge.lastBindDebugInfo}")
+                            }
+                            else -> null
+                        }
+                        _uiState.update { state ->
+                            state.copy(
                                 cleaningProgressFraction = fraction,
                                 cleaningCompletedCount = update.completed,
                                 cleaningTotalCount = update.total,
                                 cleaningSucceededCount = update.succeeded,
                                 cleaningFailedCount = update.failed,
                                 cleaningStatusText = "Bereinige (${update.completed}/${update.total}): ${update.currentLabel}",
-                                cleaningLastDetail = update.lastDetail
+                                cleaningLastDetail = update.lastDetail,
+                                cleaningDebugLogs = if (newLogLine != null) {
+                                    (state.cleaningDebugLogs + newLogLine).takeLast(120)
+                                } else {
+                                    state.cleaningDebugLogs
+                                }
                             )
                         }
                     }
                 )
+
+                appendDebugLog("ENDE: ${report.summary} (before=${report.availableBeforeBytes}, after=${report.availableAfterBytes})")
 
                 app.database.historyDao().insert(
                     CleaningHistoryEntity(
@@ -237,6 +309,7 @@ class CleanDroidViewModel(
             } catch (_: CancellationException) {
                 _uiState.update { it.copy(isCleaning = false) }
             } catch (e: Exception) {
+                appendDebugLog("EXCEPTION: ${e.javaClass.simpleName}: ${e.message}")
                 _uiState.update {
                     it.copy(
                         isCleaning = false,

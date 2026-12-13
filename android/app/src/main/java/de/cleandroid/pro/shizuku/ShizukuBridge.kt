@@ -38,7 +38,8 @@ class ShizukuBridge(private val context: Context) {
         const val SHIZUKU_PERMISSION_REQUEST_CODE = 1801
         private const val SHIZUKU_MANAGER_PKG = "moe.shizuku.privileged.api"
         private const val BIND_TIMEOUT_MS = 5_000L
-        private const val IPC_CALL_TIMEOUT_MS = 15_000L
+        private const val IPC_CALL_TIMEOUT_MS = 10_000L
+        private const val TRIM_CACHES_IPC_TIMEOUT_MS = 25_000L
     }
 
     private val _connectionState = MutableStateFlow(ShizukuConnectionState.BINDER_NOT_RUNNING)
@@ -146,7 +147,47 @@ class ShizukuBridge(private val context: Context) {
             return@withContext ShizukuExecutionResult(
                 success = false,
                 exitCode = 124,
-                output = "Zeitüberschreitung (15s) bei $packageName – übersprungen.",
+                output = "Zeitüberschreitung (10s) bei $packageName – übersprungen.",
+                requiresNativeFallback = true
+            )
+        }
+
+        parseServiceResponse(rawResponse)
+    }
+
+    suspend fun trimSystemCaches(targetBytes: Long): ShizukuExecutionResult = withContext(Dispatchers.IO) {
+        val validation = ShellCommandValidator.validateTrimCaches(targetBytes)
+        if (validation is ShellCommandValidator.ValidationResult.Denied) {
+            return@withContext ShizukuExecutionResult(
+                success = false,
+                exitCode = 126,
+                output = validation.reason,
+                requiresNativeFallback = false
+            )
+        }
+
+        val service = ensureBoundService()
+            ?: return@withContext ShizukuExecutionResult(
+                success = false,
+                exitCode = -1,
+                output = "Shizuku UserService nicht erreichbar.",
+                requiresNativeFallback = true,
+                serviceUnavailable = true
+            )
+
+        val rawResponse = runIpcWithTimeout(TRIM_CACHES_IPC_TIMEOUT_MS) {
+            try {
+                service.trimSystemCaches(targetBytes)
+            } catch (e: Exception) {
+                boundService = null
+                "EXIT:-1|BINDER_ERROR:${e.message}"
+            }
+        } ?: run {
+            boundService = null
+            return@withContext ShizukuExecutionResult(
+                success = false,
+                exitCode = 124,
+                output = "Zeitüberschreitung (25s) bei System-Cache-Trimming.",
                 requiresNativeFallback = true
             )
         }
@@ -197,13 +238,23 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
+    @Volatile
+    var lastBindDebugInfo: String = "Noch nicht gebunden"
+        private set
+
     private suspend fun ensureBoundService(): ICleanDroidShellService? = bindMutex.withLock {
-        if (refreshConnectionState() != ShizukuConnectionState.CONNECTED_READY) {
+        val state = refreshConnectionState()
+        if (state != ShizukuConnectionState.CONNECTED_READY) {
             boundService = null
+            lastBindDebugInfo = "Abbruch: Shizuku-Status=$state"
             return@withLock null
         }
-        boundService?.takeIf { it.asBinder().isBinderAlive }?.let { return@withLock it }
+        boundService?.takeIf { it.asBinder().isBinderAlive }?.let {
+            lastBindDebugInfo = "UserService wiederverwendet (v${BuildConfig.VERSION_CODE}, binderAlive=true)"
+            return@withLock it
+        }
 
+        val bindStartMs = System.currentTimeMillis()
         val userServiceArgs = Shizuku.UserServiceArgs(
             ComponentName(context.packageName, CleanDroidShizukuUserService::class.java.name)
         )
@@ -212,7 +263,7 @@ class ShizukuBridge(private val context: Context) {
             .debuggable(BuildConfig.DEBUG)
             .version(BuildConfig.VERSION_CODE)
 
-        return@withLock withTimeoutOrNull(BIND_TIMEOUT_MS) {
+        val result = withTimeoutOrNull(BIND_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 val connection = object : ServiceConnection {
                     override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -227,11 +278,19 @@ class ShizukuBridge(private val context: Context) {
                 }
                 try {
                     Shizuku.bindUserService(userServiceArgs, connection)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastBindDebugInfo = "bindUserService Exception: ${e.javaClass.simpleName}: ${e.message}"
                     if (cont.isActive) cont.resume(null)
                 }
             }
         }
+        val elapsedMs = System.currentTimeMillis() - bindStartMs
+        lastBindDebugInfo = if (result != null) {
+            "UserService neu gebunden in ${elapsedMs}ms (v${BuildConfig.VERSION_CODE}, shizukuUid=${runCatching { Shizuku.getUid() }.getOrDefault(-1)}, shizukuVer=${runCatching { Shizuku.getVersion() }.getOrDefault(-1)})"
+        } else {
+            "UserService Bind-Timeout nach ${elapsedMs}ms (v${BuildConfig.VERSION_CODE})"
+        }
+        return@withLock result
     }
 
     private fun parseServiceResponse(raw: String): ShizukuExecutionResult {

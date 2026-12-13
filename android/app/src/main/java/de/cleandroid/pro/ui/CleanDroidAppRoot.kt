@@ -96,7 +96,20 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
         containerColor = ObsidianCanvas,
         topBar = {
             TopAppBar(
-                title = { Text("CleanDroid Pro", fontWeight = FontWeight.SemiBold) },
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("CleanDroid Pro", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "v${de.cleandroid.pro.BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF64748B)
+                        )
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = ObsidianCanvas,
                     titleContentColor = Color(0xFFF1F5F9)
@@ -146,7 +159,8 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     uiState = uiState,
                     shizukuState = shizukuState,
                     onStartDryRun = { viewModel.prepareSafeOneClickDryRun() },
-                    onCancelCleaning = { viewModel.cancelCleaning() }
+                    onCancelCleaning = { viewModel.cancelCleaning() },
+                    onBuildDebugReport = { viewModel.buildFullDebugReport() }
                 )
                 1 -> AppsTab(
                     apps = uiState.scanResult?.apps.orEmpty(),
@@ -154,13 +168,15 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 )
                 2 -> DiagnosticsAndSetupTab(
                     checks = uiState.diagnosticChecks,
+                    debugLogs = uiState.cleaningDebugLogs,
                     shizukuState = shizukuState,
                     scheduleFrequency = settings.scheduleFrequency,
                     notificationsEnabled = settings.notificationsEnabled,
                     onRequestShizuku = { viewModel.requestShizukuPermission() },
                     onRefreshDiagnostics = { viewModel.refreshShizukuState() },
                     onScheduleChange = { viewModel.updateSchedule(it) },
-                    onNotificationsChange = { viewModel.updateNotifications(it) }
+                    onNotificationsChange = { viewModel.updateNotifications(it) },
+                    onBuildDebugReport = { viewModel.buildFullDebugReport() }
                 )
                 3 -> HistoryTab(history = history, totalFreedBytes = totalFreed)
             }
@@ -181,7 +197,8 @@ private fun DashboardTab(
     uiState: CleanDroidUiState,
     shizukuState: ShizukuConnectionState,
     onStartDryRun: () -> Unit,
-    onCancelCleaning: () -> Unit
+    onCancelCleaning: () -> Unit,
+    onBuildDebugReport: () -> String
 ) {
     val overview = uiState.scanResult?.storageOverview
     val animatedFraction by animateFloatAsState(
@@ -197,6 +214,8 @@ private fun DashboardTab(
     ) {
         if (uiState.isScanning || uiState.isCleaning) {
             item {
+                val context = LocalContext.current
+                var copiedLive by remember { mutableIntStateOf(0) }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -236,7 +255,6 @@ private fun DashboardTab(
                     Spacer(Modifier.height(10.dp))
 
                     if (uiState.isCleaning && uiState.cleaningCompletedCount == 0) {
-                        // Indeterminate bar until first item finishes so user always sees live activity
                         LinearProgressIndicator(
                             modifier = Modifier.fillMaxWidth(),
                             color = SkyAccent,
@@ -270,7 +288,18 @@ private fun DashboardTab(
                                 text = uiState.cleaningLastDetail,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SkyAccent,
-                                maxLines = 2
+                                maxLines = 3
+                            )
+                        }
+                        if (uiState.cleaningDebugLogs.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            DebugConsoleBox(
+                                logs = uiState.cleaningDebugLogs.takeLast(8),
+                                copiedCounter = copiedLive,
+                                onCopy = {
+                                    copyToClipboard(context, onBuildDebugReport())
+                                    copiedLive++
+                                }
                             )
                         }
                     }
@@ -281,17 +310,24 @@ private fun DashboardTab(
         val statusMsg = uiState.statusMessage
         if (!uiState.isCleaning && !statusMsg.isNullOrBlank()) {
             item {
+                val context = LocalContext.current
+                var copiedReport by remember { mutableIntStateOf(0) }
+                val fallbackPkgs = uiState.lastReport?.fallbackRequiredPackages.orEmpty()
+                val hadOnlyFallbacks = (uiState.lastReport?.succeededCount ?: 1) == 0 && fallbackPkgs.isNotEmpty()
+                val accentColor = if (hadOnlyFallbacks) AmberReview else EmeraldSafe
+                val bgColor = if (hadOnlyFallbacks) Color(0xFF271D0E) else Color(0xFF0E2419)
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFF0E2419), RoundedCornerShape(14.dp))
-                        .border(1.dp, EmeraldSafe.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                        .background(bgColor, RoundedCornerShape(14.dp))
+                        .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                         .padding(14.dp)
                 ) {
                     Text(
-                        text = "Bereinigungsbericht",
+                        text = if (hadOnlyFallbacks) "Nativer Android-Fallback erforderlich" else "Bereinigungsbericht",
                         style = MaterialTheme.typography.labelMedium,
-                        color = EmeraldSafe,
+                        color = accentColor,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(Modifier.height(4.dp))
@@ -300,6 +336,32 @@ private fun DashboardTab(
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFE2E8F0)
                     )
+                    if (fallbackPkgs.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                context.startActivity(PermissionHelper.createNativeAppDetailsIntent(fallbackPkgs.first()))
+                            }) {
+                                Text("Top-App Cache-Dialog", color = SkyAccent)
+                            }
+                            OutlinedButton(onClick = {
+                                context.startActivity(PermissionHelper.createNativeStorageManagerIntent())
+                            }) {
+                                Text("Speichermanager", color = SkyAccent)
+                            }
+                        }
+                    }
+                    if (uiState.cleaningDebugLogs.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        DebugConsoleBox(
+                            logs = uiState.cleaningDebugLogs.takeLast(12),
+                            copiedCounter = copiedReport,
+                            onCopy = {
+                                copyToClipboard(context, onBuildDebugReport())
+                                copiedReport++
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -480,15 +542,18 @@ private fun AppsTab(
 @Composable
 private fun DiagnosticsAndSetupTab(
     checks: List<DiagnosticCheck>,
+    debugLogs: List<String>,
     shizukuState: ShizukuConnectionState,
     scheduleFrequency: ScheduleFrequency,
     notificationsEnabled: Boolean,
     onRequestShizuku: () -> Unit,
     onRefreshDiagnostics: () -> Unit,
     onScheduleChange: (ScheduleFrequency) -> Unit,
-    onNotificationsChange: (Boolean) -> Unit
+    onNotificationsChange: (Boolean) -> Unit,
+    onBuildDebugReport: () -> String
 ) {
     val context = LocalContext.current
+    var copiedDiag by remember { mutableIntStateOf(0) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -558,7 +623,18 @@ private fun DiagnosticsAndSetupTab(
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Diagnosemodus", fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = onRefreshDiagnostics) { Text("Erneut prüfen", color = SkyAccent) }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        copyToClipboard(context, onBuildDebugReport())
+                        copiedDiag++
+                    }) {
+                        Text(
+                            if (copiedDiag > 0) "Kopiert ✓" else "Debug kopieren",
+                            color = EmeraldSafe
+                        )
+                    }
+                    TextButton(onClick = onRefreshDiagnostics) { Text("Erneut prüfen", color = SkyAccent) }
+                }
             }
         }
 
@@ -581,6 +657,19 @@ private fun DiagnosticsAndSetupTab(
                     Spacer(Modifier.height(4.dp))
                     Text(it, style = MaterialTheme.typography.bodySmall, color = SkyAccent)
                 }
+            }
+        }
+
+        if (debugLogs.isNotEmpty()) {
+            item {
+                DebugConsoleBox(
+                    logs = debugLogs.takeLast(20),
+                    copiedCounter = copiedDiag,
+                    onCopy = {
+                        copyToClipboard(context, onBuildDebugReport())
+                        copiedDiag++
+                    }
+                )
             }
         }
     }
@@ -681,6 +770,59 @@ private fun DryRunReviewDialog(
             TextButton(onClick = onDismiss) { Text("Abbrechen", color = CrimsonBlocked) }
         }
     )
+}
+
+@Composable
+private fun DebugConsoleBox(
+    logs: List<String>,
+    copiedCounter: Int,
+    onCopy: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF070A10), RoundedCornerShape(10.dp))
+            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "DEBUG-LOG (Build v${de.cleandroid.pro.BuildConfig.VERSION_NAME})",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFF94A3B8)
+            )
+            TextButton(onClick = onCopy) {
+                Text(
+                    text = if (copiedCounter > 0) "Log kopiert ✓" else "Debug-Log kopieren",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldSafe
+                )
+            }
+        }
+        logs.forEach { line ->
+            Text(
+                text = line,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = when {
+                    line.contains("TIMEOUT", ignoreCase = true) || line.contains("EXCEPTION", ignoreCase = true) -> AmberReview
+                    line.contains("OK [") || line.contains("erfolgreich", ignoreCase = true) -> EmeraldSafe
+                    else -> Color(0xFFCBD5E1)
+                }
+            )
+        }
+    }
+}
+
+private fun copyToClipboard(context: android.content.Context, text: String) {
+    val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return
+    cm.setPrimaryClip(android.content.ClipData.newPlainText("CleanDroid Pro Debug Log", text))
 }
 
 private fun formatBytes(bytes: Long): String {

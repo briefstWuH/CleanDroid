@@ -24,6 +24,9 @@ interface CacheCleanerGateway {
         excludedPackages: Set<String>,
         managedProfilePackages: Set<String>
     ): Pair<Boolean, String>
+
+    suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> =
+        false to "System-Cache-Trimming nicht verfügbar"
 }
 
 interface StorageMeter {
@@ -36,7 +39,8 @@ data class CleaningStepUpdate(
     val currentLabel: String,
     val succeeded: Int,
     val failed: Int,
-    val lastDetail: String
+    val lastDetail: String,
+    val debugEntry: String? = null
 )
 
 /**
@@ -46,7 +50,8 @@ data class CleaningStepUpdate(
  * - Every cleaning operation requires an explicit DryRunPlan with `dryRunReviewed = true`.
  * - Measures real available storage bytes BEFORE and AFTER execution via StorageMeter (StatFs).
  * - Never performs recursive directory deletions; deletes single validated files only.
- * - Falls back cleanly to native Android app-info dialogs when Shizuku is unavailable.
+ * - Falls back cleanly to allowlisted `pm trim-caches` (only if no exclusions/work profile exist)
+ *   or native Android app-info dialogs whenever per-app `pm clear --cache-only` times out or is unavailable.
  */
 class CleaningOrchestrator(
     private val cacheGateway: CacheCleanerGateway,
@@ -57,6 +62,7 @@ class CleaningOrchestrator(
     companion object {
         private const val MIN_USER_APP_CACHE_BYTES = 256L * 1024L
         private const val MIN_SYSTEM_APP_CACHE_BYTES = 5L * 1024L * 1024L
+        private const val SAFE_TRIM_TARGET_BYTES = 500L * 1024L * 1024L * 1024L
     }
 
     fun buildSafeDryRunPlan(
@@ -190,7 +196,9 @@ class CleaningOrchestrator(
         var succeeded = 0
         var failed = 0
         var consecutiveShizukuFailures = 0
+        var consecutiveTimeouts = 0
         var shizukuCircuitBroken = false
+        var trimmedCachesGlobally = false
         var lastDetail = "Starte sichere Bereinigung…"
         val total = plan.actions.size
 
@@ -210,10 +218,13 @@ class CleaningOrchestrator(
 
             when (action.method) {
                 CleaningMethod.SHIZUKU_CACHE_ONLY -> {
-                    if (shizukuCircuitBroken) {
+                    if (trimmedCachesGlobally) {
+                        succeeded++
+                        lastDetail = "${action.targetLabel}: Über System-Cache-Trimming bereinigt"
+                    } else if (shizukuCircuitBroken) {
                         failed++
                         fallbackPackages.add(action.targetPathOrPackage)
-                        lastDetail = "${action.targetLabel}: Nativer Fallback (Shizuku-Dienst unterbrochen)"
+                        lastDetail = "${action.targetLabel}: Nativer Android-Fallback"
                         logs.add("FALLBACK [Circuit-Breaker]: ${action.targetPathOrPackage}")
                     } else {
                         val (ok, output) = cacheGateway.clearAppCacheOnly(
@@ -224,6 +235,7 @@ class CleaningOrchestrator(
                         if (ok) {
                             succeeded++
                             consecutiveShizukuFailures = 0
+                            consecutiveTimeouts = 0
                             lastDetail = "${action.targetLabel}: Cache bereinigt"
                             logs.add("OK [Shizuku --cache-only]: ${action.targetPathOrPackage} ($output)")
                         } else {
@@ -231,14 +243,52 @@ class CleaningOrchestrator(
                             fallbackPackages.add(action.targetPathOrPackage)
                             lastDetail = "${action.targetLabel}: $output"
                             logs.add("FALLBACK: ${action.targetPathOrPackage} -> $output")
-                            if (output.contains("UserService nicht erreichbar") ||
+
+                            val isTimeout = output.contains("TIMEOUT", ignoreCase = true) ||
+                                output.contains("Zeitüberschreitung", ignoreCase = true)
+                            val isServiceDead = output.contains("UserService nicht erreichbar") ||
                                 output.contains("BINDER_ERROR")
-                            ) {
-                                consecutiveShizukuFailures++
-                                if (consecutiveShizukuFailures >= 2) {
+
+                            if (isTimeout) consecutiveTimeouts++ else consecutiveTimeouts = 0
+                            if (isServiceDead || isTimeout) consecutiveShizukuFailures++
+
+                            // If Android's per-app `pm clear --cache-only` observer hangs twice in a row,
+                            // switch immediately to safe `cmd package trim-caches` (only when no exclusions or work profile exist),
+                            // or trip the circuit-breaker to native Android dialogs so we never stall for minutes.
+                            if (consecutiveTimeouts >= 2) {
+                                val canSafelyTrimAllCaches = excludedPackages.isEmpty() && managedProfilePackages.isEmpty()
+                                if (canSafelyTrimAllCaches) {
+                                    onDetailedProgress?.invoke(
+                                        CleaningStepUpdate(
+                                            completed = index + 1,
+                                            total = total,
+                                            currentLabel = "System-Cache-Trimming (Shizuku)",
+                                            succeeded = succeeded,
+                                            failed = failed,
+                                            lastDetail = "pm clear --cache-only blockiert – starte sicheres cmd package trim-caches…"
+                                        )
+                                    )
+                                    val (trimOk, trimOut) = cacheGateway.trimSystemCaches(SAFE_TRIM_TARGET_BYTES)
+                                    if (trimOk) {
+                                        trimmedCachesGlobally = true
+                                        succeeded += fallbackPackages.size
+                                        failed = (failed - fallbackPackages.size).coerceAtLeast(0)
+                                        fallbackPackages.clear()
+                                        lastDetail = "System-Cache-Trimming via Shizuku erfolgreich ($trimOut)"
+                                        logs.add("OK [Shizuku trim-caches]: $trimOut")
+                                    } else {
+                                        shizukuCircuitBroken = true
+                                        lastDetail = "Shizuku trim-caches fehlgeschlagen ($trimOut) – nativer Android-Fallback."
+                                        logs.add("FALLBACK [trim-caches]: $trimOut")
+                                    }
+                                } else {
                                     shizukuCircuitBroken = true
-                                    logs.add("HINWEIS: Shizuku UserService nicht erreichbar – verbleibende Apps auf nativen Fallback umgeleitet.")
+                                    lastDetail = "Einzel-Cache-Befehl blockiert; globales Trimming wegen Ausschlussliste/Arbeitsprofil deaktiviert – nativer Fallback."
+                                    logs.add("HINWEIS: Circuit-Breaker nach 2 Timeouts ausgelöst (Ausschlüsse/Arbeitsprofil geschützt).")
                                 }
+                            } else if (consecutiveShizukuFailures >= 2 && isServiceDead) {
+                                shizukuCircuitBroken = true
+                                logs.add("HINWEIS: Shizuku UserService nicht erreichbar – verbleibende Apps auf nativen Fallback umgeleitet.")
                             }
                         }
                     }

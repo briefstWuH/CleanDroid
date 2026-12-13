@@ -111,6 +111,84 @@ class CleaningOrchestratorTest {
         assertEquals(120_008_192L, report.measuredFreedBytes)
     }
 
+    @Test
+    fun `switches to trimSystemCaches after two consecutive timeouts when no exclusions exist`() = runTest {
+        var trimCalled = false
+        val apps = listOf(
+            AppStorageInfo("com.example.a", "App A", 10_000_000L, 5_000_000L, 40_000_000L, false, false, false),
+            AppStorageInfo("com.example.b", "App B", 10_000_000L, 5_000_000L, 30_000_000L, false, false, false),
+            AppStorageInfo("com.example.c", "App C", 10_000_000L, 5_000_000L, 20_000_000L, false, false, false)
+        )
+        val gateway = object : CacheCleanerGateway {
+            override fun currentShizukuState() = ShizukuConnectionState.CONNECTED_READY
+            override suspend fun clearAppCacheOnly(
+                packageName: String,
+                excludedPackages: Set<String>,
+                managedProfilePackages: Set<String>
+            ): Pair<Boolean, String> = false to "TIMEOUT:Befehl nach 8s abgebrochen"
+
+            override suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> {
+                trimCalled = true
+                return true to "Success"
+            }
+        }
+        val meter = object : StorageMeter {
+            private var calls = 0
+            override fun availableBytes(): Long = if (calls++ == 0) 10_000_000_000L else 10_090_000_000L
+        }
+        val orchestrator = CleaningOrchestrator(gateway, meter, tempFolder.root)
+        val plan = orchestrator.buildSafeDryRunPlan(apps, emptyList(), emptySet(), emptySet())
+        val report = orchestrator.executeReviewedPlan(
+            plan = plan.copy(dryRunReviewed = true),
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            managedProfilePackages = emptySet()
+        )
+
+        assertTrue(trimCalled)
+        assertEquals(3, report.succeededCount)
+        assertEquals(0, report.failedCount)
+        assertEquals(90_000_000L, report.measuredFreedBytes)
+    }
+
+    @Test
+    fun `never runs global trimSystemCaches when work profile or excluded apps are present`() = runTest {
+        var trimCalled = false
+        val apps = listOf(
+            AppStorageInfo("com.example.a", "App A", 10_000_000L, 5_000_000L, 40_000_000L, false, false, false),
+            AppStorageInfo("com.example.b", "App B", 10_000_000L, 5_000_000L, 30_000_000L, false, false, false),
+            AppStorageInfo("com.example.c", "App C", 10_000_000L, 5_000_000L, 20_000_000L, false, false, false)
+        )
+        val gateway = object : CacheCleanerGateway {
+            override fun currentShizukuState() = ShizukuConnectionState.CONNECTED_READY
+            override suspend fun clearAppCacheOnly(
+                packageName: String,
+                excludedPackages: Set<String>,
+                managedProfilePackages: Set<String>
+            ): Pair<Boolean, String> = false to "TIMEOUT:Befehl nach 8s abgebrochen"
+
+            override suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> {
+                trimCalled = true
+                return true to "Success"
+            }
+        }
+        val meter = object : StorageMeter {
+            override fun availableBytes(): Long = 10_000_000_000L
+        }
+        val orchestrator = CleaningOrchestrator(gateway, meter, tempFolder.root)
+        val plan = orchestrator.buildSafeDryRunPlan(apps, emptyList(), setOf("com.protected.bank"), emptySet())
+        val report = orchestrator.executeReviewedPlan(
+            plan = plan.copy(dryRunReviewed = true),
+            excludedPackages = setOf("com.protected.bank"),
+            excludedPaths = emptySet(),
+            managedProfilePackages = emptySet()
+        )
+
+        assertFalse(trimCalled)
+        assertEquals(0, report.succeededCount)
+        assertEquals(3, report.fallbackRequiredPackages.size)
+    }
+
     private fun createOrchestrator(availableSequence: List<Long>): CleaningOrchestrator {
         var idx = 0
         val meter = object : StorageMeter {

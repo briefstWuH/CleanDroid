@@ -273,7 +273,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = 'CleanDroidPro-Android18.zip';
+    anchor.download = 'CleanDroidPro-Android18-v1.0.3.zip';
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
