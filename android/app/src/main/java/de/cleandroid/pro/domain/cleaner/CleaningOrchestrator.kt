@@ -446,6 +446,9 @@ class CleaningOrchestrator(
             )
         }
 
+        if (succeeded > 0) {
+            kotlinx.coroutines.delay(250L)
+        }
         val afterAvailable = storageMeter.availableBytes()
         val measuredFreed = (afterAvailable - beforeAvailable).coerceAtLeast(0L)
         val finishedAt = System.currentTimeMillis()

@@ -233,12 +233,12 @@ class CacheAccessibilityService : AccessibilityService() {
         }
 
         // Scroll up to 4 times in case "Speicher und Cache" is below the fold on Android 17 App-Info
-        if (scrollAttempts < 4 && (now - lastScrollElapsedMs) >= 350L) {
-            val scrollable = findFirstScrollable(root)
-            if (scrollable != null) {
-                scrollAttempts++
-                lastScrollElapsedMs = now
-                scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+        if (scrollAttempts < 4 && (now - lastScrollElapsedMs) >= 420L) {
+            scrollAttempts++
+            lastScrollElapsedMs = now
+            val scrolled = tryScrollContainerForward(root)
+            if (!scrolled || scrollAttempts >= 2) {
+                dispatchSafeScrollDownGesture()
             }
         }
         return false
@@ -254,12 +254,18 @@ class CacheAccessibilityService : AccessibilityService() {
         }
 
         if (clearCacheMatches.isEmpty()) {
-            if (elapsedOnStorage >= 900L && scrollAttempts < 2 && (now - lastScrollElapsedMs) >= 450L) {
-                val scrollable = findFirstScrollable(root)
-                if (scrollable != null) {
-                    scrollAttempts++
-                    lastScrollElapsedMs = now
-                    scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            // On Android 17 Material 3 Expressive, "Cache leeren" sits below "Insgesamt" (below the fold).
+            // Use RecyclerView scroll + real swipe-up gesture to collapse CollapsingToolbar and reveal it.
+            if (elapsedOnStorage >= 550L && scrollAttempts < 3 && (now - lastScrollElapsedMs) >= 650L) {
+                scrollAttempts++
+                lastScrollElapsedMs = now
+                if (scrollAttempts == 1) {
+                    val scrolled = tryScrollContainerForward(root)
+                    if (!scrolled) {
+                        dispatchSafeScrollDownGesture()
+                    }
+                } else {
+                    dispatchSafeScrollDownGesture()
                 }
             }
             return false
@@ -349,6 +355,24 @@ class CacheAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun dispatchSafeScrollDownGesture(): Boolean {
+        return try {
+            val dm = resources.displayMetrics
+            val x = dm.widthPixels * 0.5f
+            val startY = dm.heightPixels * 0.78f
+            val endY = dm.heightPixels * 0.26f
+            val swipePath = Path().apply {
+                moveTo(x, startY)
+                lineTo(x, endY)
+            }
+            val stroke = GestureDescription.StrokeDescription(swipePath, 0L, 260L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun isScreenStillComputing(root: AccessibilityNodeInfo): Boolean {
         val texts = collectSubtreeTexts(root)
         return texts.any { raw ->
@@ -360,22 +384,29 @@ class CacheAccessibilityService : AccessibilityService() {
     private fun captureCompactSettingsSnapshot(): String {
         val roots = getSettingsRoots()
         if (roots.isEmpty()) return "[root=null]"
-        val parts = mutableListOf<String>()
+        val allItems = mutableListOf<String>()
+        val clickableItems = mutableListOf<String>()
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 24 || parts.size >= 24) return
-            val label = (node.text ?: node.contentDescription)?.toString()?.trim()?.replace("\n", " ")
+            if (node == null || depth > 40 || allItems.size >= 80) return
+            val label = (node.text ?: node.contentDescription ?: node.stateDescription)
+                ?.toString()?.trim()?.replace("\n", " ")
+            val shortId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
             if (!label.isNullOrBlank()) {
-                val shortId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
                 val flags = "c=${if (node.isClickable) 1 else 0},e=${if (node.isEnabled) 1 else 0}"
                 val entry = if (shortId.isNotEmpty()) "$label($shortId,$flags)" else "$label($flags)"
-                parts.add(entry)
+                allItems.add(entry)
+                if (isNodeActionClickable(node) && clickableItems.size < 12) {
+                    clickableItems.add(entry)
+                }
             }
             for (i in 0 until node.childCount) {
                 walk(node.getChild(i), depth + 1)
             }
         }
         roots.forEach { walk(it, 0) }
-        return "[UI(roots=${roots.size}): ${parts.joinToString(" | ").take(420)}]"
+        val btnSummary = clickableItems.joinToString(" | ").take(240)
+        val tailSummary = allItems.takeLast(12).joinToString(" | ").take(320)
+        return "[BTN: $btnSummary] [TAIL(${allItems.size}): $tailSummary]"
     }
 
     private fun advanceToNext(cleaned: Boolean, alreadyEmpty: Boolean, detail: String) {
@@ -431,7 +462,7 @@ class CacheAccessibilityService : AccessibilityService() {
     ): List<AccessibilityNodeInfo> {
         val matches = mutableListOf<AccessibilityNodeInfo>()
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 20) return
+            if (node == null || depth > 40) return
             if (predicate(node)) {
                 matches.add(node)
             }
@@ -443,15 +474,34 @@ class CacheAccessibilityService : AccessibilityService() {
         return matches
     }
 
-    private fun findFirstScrollable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (node.isScrollable) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val found = findFirstScrollable(child)
-            if (found != null) return found
+    private fun tryScrollContainerForward(root: AccessibilityNodeInfo?): Boolean {
+        val scrollables = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 30) return
+            if (node.isScrollable) {
+                scrollables.add(node)
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i), depth + 1)
+            }
         }
-        return null
+        walk(root, 0)
+        // Prefer RecyclerView / ListView / ScrollView before generic containers
+        val sorted = scrollables.sortedByDescending { node ->
+            val cls = node.className?.toString().orEmpty()
+            when {
+                cls.contains("RecyclerView", ignoreCase = true) -> 3
+                cls.contains("ListView", ignoreCase = true) -> 2
+                cls.contains("ScrollView", ignoreCase = true) -> 1
+                else -> 0
+            }
+        }
+        for (candidate in sorted) {
+            if (candidate.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isNodeActionClickable(node: AccessibilityNodeInfo): Boolean {
