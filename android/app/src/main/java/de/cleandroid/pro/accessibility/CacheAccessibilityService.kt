@@ -254,20 +254,6 @@ class CacheAccessibilityService : AccessibilityService() {
         }
 
         if (clearCacheMatches.isEmpty()) {
-            // On Android 17 Material 3 Expressive, "Cache leeren" sits below "Insgesamt" (below the fold).
-            // Use RecyclerView scroll + real swipe-up gesture to collapse CollapsingToolbar and reveal it.
-            if (elapsedOnStorage >= 550L && scrollAttempts < 3 && (now - lastScrollElapsedMs) >= 650L) {
-                scrollAttempts++
-                lastScrollElapsedMs = now
-                if (scrollAttempts == 1) {
-                    val scrolled = tryScrollContainerForward(root)
-                    if (!scrolled) {
-                        dispatchSafeScrollDownGesture()
-                    }
-                } else {
-                    dispatchSafeScrollDownGesture()
-                }
-            }
             return false
         }
 
@@ -278,8 +264,20 @@ class CacheAccessibilityService : AccessibilityService() {
             val ancestorTexts = clickableAncestor?.let { collectSubtreeTexts(it) }.orEmpty()
             val matchTexts = collectSubtreeTexts(match)
 
+            // On Android 17 Material 3 Expressive, the circular icon button can be a clickable sibling
+            // inside the same single-button LinearLayout container as the "Cache leeren" TextView.
+            val parent = match.parent
+            val parentTexts = parent?.let { collectSubtreeTexts(it) }.orEmpty()
+            val safeSiblingClickable: AccessibilityNodeInfo? =
+                if (parent != null && AccessibilityCacheMatcher.isSafeClearCacheSubtree(parentTexts)) {
+                    (0 until parent.childCount)
+                        .mapNotNull { idx -> parent.getChild(idx) }
+                        .firstOrNull { child -> isNodeActionClickable(child) }
+                } else null
+
             val safeTarget: AccessibilityNodeInfo? = when {
                 clickableAncestor != null && AccessibilityCacheMatcher.isSafeClearCacheSubtree(ancestorTexts) -> clickableAncestor
+                safeSiblingClickable != null -> safeSiblingClickable
                 AccessibilityCacheMatcher.isSafeClearCacheSubtree(matchTexts) -> match
                 else -> null
             }
