@@ -1,7 +1,10 @@
 package de.cleandroid.pro.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Environment
 import android.os.Handler
@@ -25,7 +28,8 @@ import de.cleandroid.pro.MainActivity
  *    - Phase 2 (WAIT_STORAGE_SCREEN): Finds and clicks ONLY "Cache leeren" / "Clear cache",
  *      verified via AccessibilityCacheMatcher against a hard denylist forbidding
  *      "Speicherinhalt löschen", "Daten löschen", "Clear storage", "Manage space", etc.
- * 4. Watchdog timeout prevents hanging on unusual system apps and always returns to CleanDroid Pro.
+ * 4. Waits for storage size computation ("Wird berechnet…") before treating a disabled button as 0 B.
+ * 5. Falls back to verified bounds tap via dispatchGesture if Android 17's Settings node rejects ACTION_CLICK.
  */
 class CacheAccessibilityService : AccessibilityService() {
 
@@ -43,17 +47,19 @@ class CacheAccessibilityService : AccessibilityService() {
     private var storageClickElapsedMs: Long = 0L
     private var scrollAttempts: Int = 0
     private var lastScrollElapsedMs: Long = 0L
+    private var lastStorageDebugTrace: String = ""
 
     private val watchdogRunnable = Runnable {
         if (!AccessibilityCacheQueue.state.value.isRunning) return@Runnable
+        val snapshot = captureCompactSettingsSnapshot()
         val reason = when (phase) {
-            StepPhase.WAIT_APP_INFO -> "Speicher & Cache nicht gefunden (Timeout)"
-            StepPhase.WAIT_STORAGE_SCREEN -> "Cache leeren nicht verfügbar (Timeout)"
+            StepPhase.WAIT_APP_INFO -> "Speicher & Cache nicht gefunden (Timeout) $snapshot"
+            StepPhase.WAIT_STORAGE_SCREEN -> "Cache leeren nicht verfügbar (Timeout) ${lastStorageDebugTrace.ifBlank { snapshot }}"
             StepPhase.WAIT_AFTER_CLICK -> "Cache geleert"
             StepPhase.IDLE -> "Übersprungen"
         }
         val wasClicked = phase == StepPhase.WAIT_AFTER_CLICK
-        advanceToNext(cleaned = wasClicked, alreadyEmpty = false, detail = reason)
+        advanceToNext(cleaned = wasClicked, alreadyEmpty = false, detail = reason.trim())
     }
 
     private val postClickAdvanceRunnable = Runnable {
@@ -118,6 +124,24 @@ class CacheAccessibilityService : AccessibilityService() {
         processActiveWindow()
     }
 
+    private fun getSettingsRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() == SETTINGS_PACKAGE) {
+            roots.add(active)
+        }
+        try {
+            windows?.forEach { win ->
+                val r = win.root
+                if (r != null && r.packageName?.toString() == SETTINGS_PACKAGE && roots.none { it == r }) {
+                    roots.add(r)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return roots
+    }
+
     private fun processActiveWindow() {
         if (!AccessibilityCacheQueue.state.value.isRunning) return
         if (phase == StepPhase.IDLE || phase == StepPhase.WAIT_AFTER_CLICK) return
@@ -130,12 +154,19 @@ class CacheAccessibilityService : AccessibilityService() {
             return
         }
 
-        val root = rootInActiveWindow ?: return
-        if (root.packageName?.toString() != SETTINGS_PACKAGE) return
-        when (phase) {
-            StepPhase.WAIT_APP_INFO -> handleAppInfoScreen(root, now)
-            StepPhase.WAIT_STORAGE_SCREEN -> handleStorageScreen(root)
-            else -> Unit
+        val roots = getSettingsRoots()
+        if (roots.isEmpty()) return
+
+        for (root in roots) {
+            when (phase) {
+                StepPhase.WAIT_APP_INFO -> {
+                    if (handleAppInfoScreen(root, now)) return
+                }
+                StepPhase.WAIT_STORAGE_SCREEN -> {
+                    if (handleStorageScreen(root, now)) return
+                }
+                else -> return
+            }
         }
     }
 
@@ -153,6 +184,7 @@ class CacheAccessibilityService : AccessibilityService() {
         storageClickElapsedMs = 0L
         scrollAttempts = 0
         lastScrollElapsedMs = 0L
+        lastStorageDebugTrace = ""
 
         val intent = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -176,28 +208,26 @@ class CacheAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun handleAppInfoScreen(root: AccessibilityNodeInfo, now: Long) {
-        val storageMatch = findFirstMatchingNode(root) { node ->
+    private fun handleAppInfoScreen(root: AccessibilityNodeInfo, now: Long): Boolean {
+        val storageMatches = findAllMatchingNodes(root) { node ->
             AccessibilityCacheMatcher.isStorageSectionLabel(node.text) ||
                 AccessibilityCacheMatcher.isStorageSectionLabel(node.contentDescription)
         }
 
-        if (storageMatch != null) {
-            val clickable = findClickableAncestor(storageMatch)
-            if (clickable != null) {
-                val texts = collectSubtreeTexts(clickable)
-                if (AccessibilityCacheMatcher.isSafeStorageSectionSubtree(texts) && clickable.isEnabled) {
-                    val clicked = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    if (clicked) {
-                        phase = StepPhase.WAIT_STORAGE_SCREEN
-                        storageClickElapsedMs = SystemClock.elapsedRealtime()
-                        mainHandler.removeCallbacks(pollWindowRunnable)
-                        mainHandler.postDelayed(pollWindowRunnable, MIN_STORAGE_SETTLE_MS + 40L)
-                        return
-                    }
+        for (match in storageMatches) {
+            val clickable = findClickableAncestor(match) ?: match
+            val texts = collectSubtreeTexts(clickable)
+            if (AccessibilityCacheMatcher.isSafeStorageSectionSubtree(texts) && clickable.isEnabled) {
+                val clicked = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
+                    (clickable != match && match.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                if (clicked) {
+                    phase = StepPhase.WAIT_STORAGE_SCREEN
+                    storageClickElapsedMs = SystemClock.elapsedRealtime()
+                    mainHandler.removeCallbacks(pollWindowRunnable)
+                    mainHandler.postDelayed(pollWindowRunnable, MIN_STORAGE_SETTLE_MS + 40L)
+                    return true
                 }
             }
-            return
         }
 
         // Scroll once or twice in case "Speicher & Cache" is below the fold on smaller displays
@@ -209,45 +239,133 @@ class CacheAccessibilityService : AccessibilityService() {
                 scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
             }
         }
+        return false
     }
 
-    private fun handleStorageScreen(root: AccessibilityNodeInfo) {
-        val clearCacheMatch = findFirstMatchingNode(root) { node ->
+    private fun handleStorageScreen(root: AccessibilityNodeInfo, now: Long): Boolean {
+        val elapsedOnStorage = now - storageClickElapsedMs
+
+        val clearCacheMatches = findAllMatchingNodes(root) { node ->
             AccessibilityCacheMatcher.isClearCacheLabel(node.text) ||
-                AccessibilityCacheMatcher.isClearCacheLabel(node.contentDescription)
-        } ?: return
-
-        val clickable = findClickableAncestor(clearCacheMatch) ?: return
-        val subtreeTexts = collectSubtreeTexts(clickable)
-
-        // HARD SAFETY INVARIANT: Never tap if the clickable container contains any forbidden word
-        // (e.g., "Speicherinhalt", "Daten", "Clear storage", "Manage space")
-        if (!AccessibilityCacheMatcher.isSafeClearCacheSubtree(subtreeTexts)) {
-            advanceToNext(
-                cleaned = false,
-                alreadyEmpty = false,
-                detail = "Sicherheitsstopp: Button-Container enthielt geschützte Beschriftung"
-            )
-            return
+                AccessibilityCacheMatcher.isClearCacheLabel(node.contentDescription) ||
+                AccessibilityCacheMatcher.isClearCacheLabel(node.stateDescription)
         }
 
-        val isEnabled = clearCacheMatch.isEnabled && clickable.isEnabled
-        if (!isEnabled) {
+        if (clearCacheMatches.isEmpty()) {
+            return false
+        }
+
+        var sawDisabledSafeCandidate = false
+
+        for (match in clearCacheMatches) {
+            val clickableAncestor = findClickableAncestor(match)
+            val ancestorTexts = clickableAncestor?.let { collectSubtreeTexts(it) }.orEmpty()
+            val matchTexts = collectSubtreeTexts(match)
+
+            val safeTarget: AccessibilityNodeInfo? = when {
+                clickableAncestor != null && AccessibilityCacheMatcher.isSafeClearCacheSubtree(ancestorTexts) -> clickableAncestor
+                AccessibilityCacheMatcher.isSafeClearCacheSubtree(matchTexts) -> match
+                else -> null
+            }
+
+            if (safeTarget == null) {
+                lastStorageDebugTrace = "matchBlocked(ancestor=${ancestorTexts.take(4)}, self=${matchTexts.take(4)})"
+                continue
+            }
+
+            val isEnabled = match.isEnabled && safeTarget.isEnabled
+            if (!isEnabled) {
+                sawDisabledSafeCandidate = true
+                lastStorageDebugTrace = "disabled(id=${safeTarget.viewIdResourceName}, elapsed=${elapsedOnStorage}ms)"
+                continue
+            }
+
+            // 1. Try standard Accessibility ACTION_CLICK on verified safe target (and match node)
+            var clicked = safeTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (!clicked && safeTarget != match) {
+                clicked = match.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            if (clicked) {
+                onClearCacheTriggered()
+                return true
+            }
+
+            // 2. Fallback for Android 17 Compose/Material3 Expressive buttons that reject ACTION_CLICK:
+            //    Tap the exact verified bounding box center of the "Cache leeren" node via dispatchGesture.
+            val bounds = Rect()
+            safeTarget.getBoundsInScreen(bounds)
+            if (bounds.isEmpty) {
+                match.getBoundsInScreen(bounds)
+            }
+            if (!bounds.isEmpty && bounds.width() > 4 && bounds.height() > 4) {
+                if (dispatchSafeSingleTap(bounds.exactCenterX(), bounds.exactCenterY())) {
+                    onClearCacheTriggered()
+                    return true
+                }
+            }
+
+            lastStorageDebugTrace = "clickFailed(id=${safeTarget.viewIdResourceName}, c=${safeTarget.isClickable}, b=$bounds)"
+        }
+
+        // Wait at least COMPUTE_GRACE_MS before declaring a disabled "Cache leeren" button as already 0 B,
+        // because Android Settings temporarily disables it while "Wird berechnet…" runs.
+        if (sawDisabledSafeCandidate && elapsedOnStorage >= COMPUTE_GRACE_MS && !isScreenStillComputing(root)) {
             advanceToNext(
                 cleaned = false,
                 alreadyEmpty = true,
                 detail = "Cache bereits leer (0 B)"
             )
-            return
+            return true
         }
 
-        val clicked = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        if (clicked) {
-            phase = StepPhase.WAIT_AFTER_CLICK
-            mainHandler.removeCallbacks(watchdogRunnable)
-            mainHandler.removeCallbacks(pollWindowRunnable)
-            mainHandler.postDelayed(postClickAdvanceRunnable, POST_CLICK_SETTLE_MS)
+        return false
+    }
+
+    private fun onClearCacheTriggered() {
+        phase = StepPhase.WAIT_AFTER_CLICK
+        mainHandler.removeCallbacks(watchdogRunnable)
+        mainHandler.removeCallbacks(pollWindowRunnable)
+        mainHandler.postDelayed(postClickAdvanceRunnable, POST_CLICK_SETTLE_MS)
+    }
+
+    private fun dispatchSafeSingleTap(x: Float, y: Float): Boolean {
+        return try {
+            val tapPath = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(tapPath, 0L, 65L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        } catch (_: Throwable) {
+            false
         }
+    }
+
+    private fun isScreenStillComputing(root: AccessibilityNodeInfo): Boolean {
+        val texts = collectSubtreeTexts(root)
+        return texts.any { raw ->
+            val norm = AccessibilityCacheMatcher.normalize(raw)
+            norm.contains("wird berechnet") || norm.contains("computing") || norm.contains("calculating")
+        }
+    }
+
+    private fun captureCompactSettingsSnapshot(): String {
+        val roots = getSettingsRoots()
+        if (roots.isEmpty()) return "[root=null]"
+        val parts = mutableListOf<String>()
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 12 || parts.size >= 14) return
+            val label = (node.text ?: node.contentDescription)?.toString()?.trim()?.replace("\n", " ")
+            if (!label.isNullOrBlank()) {
+                val shortId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
+                val flags = "c=${if (node.isClickable) 1 else 0},e=${if (node.isEnabled) 1 else 0}"
+                val entry = if (shortId.isNotEmpty()) "$label($shortId,$flags)" else "$label($flags)"
+                parts.add(entry)
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i), depth + 1)
+            }
+        }
+        walk(roots.first(), 0)
+        return "[UI: ${parts.joinToString(" | ").take(260)}]"
     }
 
     private fun advanceToNext(cleaned: Boolean, alreadyEmpty: Boolean, detail: String) {
@@ -297,18 +415,22 @@ class CacheAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun findFirstMatchingNode(
-        node: AccessibilityNodeInfo?,
+    private fun findAllMatchingNodes(
+        root: AccessibilityNodeInfo?,
         predicate: (AccessibilityNodeInfo) -> Boolean
-    ): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (predicate(node)) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val found = findFirstMatchingNode(child, predicate)
-            if (found != null) return found
+    ): List<AccessibilityNodeInfo> {
+        val matches = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 20) return
+            if (predicate(node)) {
+                matches.add(node)
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i), depth + 1)
+            }
         }
-        return null
+        walk(root, 0)
+        return matches
     }
 
     private fun findFirstScrollable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -322,11 +444,16 @@ class CacheAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private fun isNodeActionClickable(node: AccessibilityNodeInfo): Boolean {
+        if (node.isClickable) return true
+        return node.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true
+    }
+
     private fun findClickableAncestor(start: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         var current: AccessibilityNodeInfo? = start
         var depth = 0
-        while (current != null && depth < 6) {
-            if (current.isClickable) return current
+        while (current != null && depth < 8) {
+            if (isNodeActionClickable(current)) return current
             current = current.parent
             depth++
         }
@@ -339,6 +466,7 @@ class CacheAccessibilityService : AccessibilityService() {
             if (current == null || depth > 8) return
             if (!current.text.isNullOrBlank()) result.add(current.text)
             if (!current.contentDescription.isNullOrBlank()) result.add(current.contentDescription)
+            if (!current.stateDescription.isNullOrBlank()) result.add(current.stateDescription)
             for (i in 0 until current.childCount) {
                 walk(current.getChild(i), depth + 1)
             }
@@ -351,9 +479,10 @@ class CacheAccessibilityService : AccessibilityService() {
         private const val SETTINGS_PACKAGE = "com.android.settings"
         private const val MIN_SETTLE_MS = 320L
         private const val MIN_STORAGE_SETTLE_MS = 220L
-        private const val POLL_INTERVAL_MS = 220L
-        private const val POST_CLICK_SETTLE_MS = 480L
+        private const val COMPUTE_GRACE_MS = 1_300L
+        private const val POLL_INTERVAL_MS = 200L
+        private const val POST_CLICK_SETTLE_MS = 550L
         private const val BETWEEN_APPS_DELAY_MS = 140L
-        private const val PER_APP_WATCHDOG_MS = 5_500L
+        private const val PER_APP_WATCHDOG_MS = 6_000L
     }
 }

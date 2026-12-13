@@ -10,6 +10,8 @@ class AccessibilityCacheMatcherTest {
     fun matchesGermanAndEnglishClearCacheLabelsOnly() {
         assertTrue(AccessibilityCacheMatcher.isClearCacheLabel("Cache leeren"))
         assertTrue(AccessibilityCacheMatcher.isClearCacheLabel("  CACHE   LEEREN "))
+        assertTrue(AccessibilityCacheMatcher.isClearCacheLabel("Cache\u00ADleeren"))
+        assertTrue(AccessibilityCacheMatcher.isClearCacheLabel("Cache leeren, Schaltfläche"))
         assertTrue(AccessibilityCacheMatcher.isClearCacheLabel("Clear cache"))
         assertTrue(AccessibilityCacheMatcher.isClearCacheLabel("Cache löschen"))
     }
@@ -29,7 +31,8 @@ class AccessibilityCacheMatcherTest {
             "Beenden erzwingen",
             "Force stop",
             "Zurücksetzen",
-            "Speicher und Cache"
+            "Speicher und Cache",
+            "Cache leeren und Daten löschen"
         )
         forbidden.forEach { label ->
             assertFalse("Expected '$label' to be rejected as Clear Cache", AccessibilityCacheMatcher.isClearCacheLabel(label))

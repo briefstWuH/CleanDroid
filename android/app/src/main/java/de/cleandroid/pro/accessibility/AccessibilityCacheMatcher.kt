@@ -59,12 +59,19 @@ object AccessibilityCacheMatcher {
     private val ALLOWED_CLEAR_CACHE_LABELS = setOf(
         "cache leeren",
         "clear cache",
-        "cache löschen"
+        "cache löschen",
+        "cache-speicher leeren",
+        "cache-speicher löschen"
     )
 
     fun normalize(raw: CharSequence?): String {
         if (raw == null) return ""
         return raw.toString()
+            .replace("\u00AD", "")
+            .replace("\u200B", "")
+            .replace("\u200C", "")
+            .replace("\u200D", "")
+            .replace("\uFEFF", "")
             .replace('\u00A0', ' ')
             .trim()
             .replace(Regex("\\s+"), " ")
@@ -83,7 +90,6 @@ object AccessibilityCacheMatcher {
 
     /**
      * Denylist for destructive actions when clicking the "Speicher & Cache" row in App Info.
-     * Note: Does not forbid the word "speicher" or "storage" itself, since the row is titled "Speicher und Cache".
      */
     fun containsForbiddenActionText(raw: CharSequence?): Boolean {
         val norm = normalize(raw)
@@ -105,13 +111,17 @@ object AccessibilityCacheMatcher {
     }
 
     /**
-     * Strictly matches ONLY the "Cache leeren" / "Clear cache" button.
+     * Strictly matches ONLY the "Cache leeren" / "Clear cache" button (including Compose/M3
+     * labels that may append a short accessibility role suffix like ", schaltfläche").
      */
     fun isClearCacheLabel(raw: CharSequence?): Boolean {
         val norm = normalize(raw)
         if (norm.isEmpty()) return false
         if (containsForbiddenStorageOrDataText(norm)) return false
-        return norm in ALLOWED_CLEAR_CACHE_LABELS
+        if (norm in ALLOWED_CLEAR_CACHE_LABELS) return true
+        return ALLOWED_CLEAR_CACHE_LABELS.any { allowed ->
+            norm.startsWith("$allowed,") || norm.startsWith("$allowed ") || norm.startsWith("$allowed(")
+        }
     }
 
     /**
@@ -124,7 +134,7 @@ object AccessibilityCacheMatcher {
             val norm = normalize(item)
             if (norm.isEmpty()) continue
             if (containsForbiddenStorageOrDataText(norm)) return false
-            if (norm in ALLOWED_CLEAR_CACHE_LABELS) {
+            if (isClearCacheLabel(norm)) {
                 hasExactCacheLabel = true
             }
         }
