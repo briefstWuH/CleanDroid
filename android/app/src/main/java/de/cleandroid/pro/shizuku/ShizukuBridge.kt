@@ -38,7 +38,7 @@ class ShizukuBridge(private val context: Context) {
         const val SHIZUKU_PERMISSION_REQUEST_CODE = 1801
         private const val SHIZUKU_MANAGER_PKG = "moe.shizuku.privileged.api"
         private const val BIND_TIMEOUT_MS = 5_000L
-        private const val IPC_CALL_TIMEOUT_MS = 23_000L
+        private const val IPC_CALL_TIMEOUT_MS = 8_000L
         private const val TRIM_CACHES_IPC_TIMEOUT_MS = 95_000L
     }
 
@@ -147,7 +147,7 @@ class ShizukuBridge(private val context: Context) {
             return@withContext ShizukuExecutionResult(
                 success = false,
                 exitCode = 124,
-                output = "Zeitüberschreitung (23s) bei $packageName – übersprungen.",
+                output = "Zeitüberschreitung (8s) bei $packageName – übersprungen.",
                 requiresNativeFallback = true
             )
         }

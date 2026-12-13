@@ -46,6 +46,8 @@ data class CleanDroidUiState(
     val cleaningLiveFreedBytes: Long = 0L,
     val cleaningLastDetail: String = "",
     val cleaningDebugLogs: List<String> = emptyList(),
+    val selectedManualFilePaths: Set<String> = emptySet(),
+    val pendingManualDeletePaths: List<String>? = null,
     val lastReport: CleaningExecutionReport? = null,
     val diagnosticChecks: List<DiagnosticCheck> = emptyList(),
     val isRunningDiagnostics: Boolean = false,
@@ -171,7 +173,14 @@ class CleanDroidViewModel(
                     _uiState.update { it.copy(scanProgress = progress) }
                 }
             )
-            _uiState.update { it.copy(isScanning = false, scanResult = result) }
+            _uiState.update {
+                it.copy(
+                    isScanning = false,
+                    scanResult = result,
+                    selectedManualFilePaths = emptySet(),
+                    pendingManualDeletePaths = null
+                )
+            }
         }
     }
 
@@ -342,6 +351,134 @@ class CleanDroidViewModel(
                 }
             } finally {
                 tickerJob.cancel()
+            }
+        }
+    }
+
+    fun toggleManualFileSelection(path: String) {
+        _uiState.update { state ->
+            val updated = if (path in state.selectedManualFilePaths) {
+                state.selectedManualFilePaths - path
+            } else {
+                state.selectedManualFilePaths + path
+            }
+            state.copy(selectedManualFilePaths = updated)
+        }
+    }
+
+    fun selectAllManualFiles(paths: List<String>) {
+        _uiState.update { state ->
+            state.copy(selectedManualFilePaths = state.selectedManualFilePaths + paths)
+        }
+    }
+
+    fun clearManualFileSelection() {
+        _uiState.update { it.copy(selectedManualFilePaths = emptySet()) }
+    }
+
+    fun requestManualDeleteDryRun() {
+        val selected = _uiState.value.selectedManualFilePaths.toList()
+        if (selected.isEmpty()) return
+        _uiState.update { it.copy(pendingManualDeletePaths = selected) }
+    }
+
+    fun dismissManualDeleteDialog() {
+        _uiState.update { it.copy(pendingManualDeletePaths = null) }
+    }
+
+    fun confirmAndDeleteSelectedFiles() {
+        val targets = _uiState.value.pendingManualDeletePaths.orEmpty()
+        if (targets.isEmpty()) return
+        cleaningJob?.cancel()
+        cleaningJob = viewModelScope.launch {
+            val rules = app.database.exclusionDao().getAllRulesSnapshot()
+            val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
+            val beforeSnapshot = app.scannerEngine.measureAvailableDataBytes()
+            val startMs = System.currentTimeMillis()
+
+            _uiState.update {
+                it.copy(
+                    pendingManualDeletePaths = null,
+                    isCleaning = true,
+                    cleaningProgressFraction = 0f,
+                    cleaningCompletedCount = 0,
+                    cleaningTotalCount = targets.size,
+                    cleaningSucceededCount = 0,
+                    cleaningFailedCount = 0,
+                    cleaningElapsedSeconds = 0,
+                    cleaningLiveFreedBytes = 0L,
+                    cleaningStatusText = "Lösche ausgewählte Dateien (0/${targets.size})…",
+                    cleaningLastDetail = "Starte manuelle Bereinigung…",
+                    cleaningDebugLogs = listOf(
+                        timestamped("MANUELLE LÖSCHUNG START: ${targets.size} ausgewählte Dateien · FreeBefore=${beforeSnapshot / (1024 * 1024)} MB")
+                    ),
+                    statusMessage = null
+                )
+            }
+
+            try {
+                val report = orchestrator.executeManualFileDeletion(
+                    paths = targets,
+                    excludedPaths = excludedPaths,
+                    onDetailedProgress = { update ->
+                        val fraction = if (update.total > 0) {
+                            (update.completed.toFloat() / update.total.toFloat()).coerceIn(0f, 1f)
+                        } else 1f
+                        val liveFreed = (app.scannerEngine.measureAvailableDataBytes() - beforeSnapshot).coerceAtLeast(0L)
+                        val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
+                        _uiState.update { state ->
+                            state.copy(
+                                cleaningProgressFraction = fraction,
+                                cleaningCompletedCount = update.completed,
+                                cleaningTotalCount = update.total,
+                                cleaningSucceededCount = update.succeeded,
+                                cleaningFailedCount = update.failed,
+                                cleaningElapsedSeconds = elapsedSec,
+                                cleaningLiveFreedBytes = liveFreed,
+                                cleaningStatusText = "Lösche (${update.completed}/${update.total}): ${update.currentLabel}",
+                                cleaningLastDetail = update.lastDetail,
+                                cleaningDebugLogs = (state.cleaningDebugLogs + timestamped("[${update.completed}/${update.total}] ${update.lastDetail}")).takeLast(120)
+                            )
+                        }
+                    }
+                )
+
+                appendDebugLog("ENDE MANUELL: ${report.summary}")
+
+                app.database.historyDao().insert(
+                    CleaningHistoryEntity(
+                        timestampMillis = report.finishedAtMillis,
+                        triggerSource = "MANUAL_SELECTION",
+                        measuredFreedBytes = report.measuredFreedBytes,
+                        estimatedFreedBytes = report.estimatedFreedBytes,
+                        itemsCleanedCount = report.succeededCount,
+                        shizukuUsed = false,
+                        dryRunVerified = true,
+                        summary = report.summary
+                    )
+                )
+
+                _uiState.update {
+                    it.copy(
+                        isCleaning = false,
+                        cleaningProgressFraction = 1f,
+                        cleaningLiveFreedBytes = report.measuredFreedBytes,
+                        selectedManualFilePaths = emptySet(),
+                        lastReport = report,
+                        statusMessage = report.summary
+                    )
+                }
+                startFullScan()
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isCleaning = false) }
+            } catch (e: Exception) {
+                appendDebugLog("EXCEPTION MANUELL: ${e.javaClass.simpleName}: ${e.message}")
+                _uiState.update {
+                    it.copy(
+                        isCleaning = false,
+                        statusMessage = "Fehler beim manuellen Löschen: ${e.message}"
+                    )
+                }
             }
         }
     }

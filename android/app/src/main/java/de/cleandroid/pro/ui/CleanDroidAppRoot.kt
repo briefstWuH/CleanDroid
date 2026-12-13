@@ -6,6 +6,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,12 +24,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -59,6 +63,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
@@ -160,7 +165,10 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     shizukuState = shizukuState,
                     onStartDryRun = { viewModel.prepareSafeOneClickDryRun() },
                     onCancelCleaning = { viewModel.cancelCleaning() },
-                    onBuildDebugReport = { viewModel.buildFullDebugReport() }
+                    onToggleManualFile = { viewModel.toggleManualFileSelection(it) },
+                    onSelectAllManualFiles = { viewModel.selectAllManualFiles(it) },
+                    onClearManualSelection = { viewModel.clearManualFileSelection() },
+                    onRequestManualDelete = { viewModel.requestManualDeleteDryRun() }
                 )
                 1 -> AppsTab(
                     apps = uiState.scanResult?.apps.orEmpty(),
@@ -190,6 +198,22 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
             onConfirm = { viewModel.confirmAndExecuteDryRun() }
         )
     }
+
+    uiState.pendingManualDeletePaths?.let { paths ->
+        val sizeLookup = buildMap<String, Long> {
+            uiState.scanResult?.files?.forEach { put(it.path, it.sizeBytes) }
+            uiState.scanResult?.duplicateGroups?.forEach { g ->
+                g.files.forEach { put(it.path, it.sizeBytes) }
+            }
+        }
+        val totalSelectedBytes = paths.sumOf { sizeLookup[it] ?: 0L }
+        ManualDeleteConfirmDialog(
+            paths = paths,
+            totalBytes = totalSelectedBytes,
+            onDismiss = { viewModel.dismissManualDeleteDialog() },
+            onConfirm = { viewModel.confirmAndDeleteSelectedFiles() }
+        )
+    }
 }
 
 @Composable
@@ -198,7 +222,10 @@ private fun DashboardTab(
     shizukuState: ShizukuConnectionState,
     onStartDryRun: () -> Unit,
     onCancelCleaning: () -> Unit,
-    onBuildDebugReport: () -> String
+    onToggleManualFile: (String) -> Unit,
+    onSelectAllManualFiles: (List<String>) -> Unit,
+    onClearManualSelection: () -> Unit,
+    onRequestManualDelete: () -> Unit
 ) {
     val overview = uiState.scanResult?.storageOverview
     val animatedFraction by animateFloatAsState(
@@ -207,15 +234,29 @@ private fun DashboardTab(
         label = "storageRing"
     )
 
+    val scanForBar = uiState.scanResult
+    val sizeLookupForBar = remember(scanForBar) {
+        buildMap<String, Long> {
+            scanForBar?.files?.forEach { put(it.path, it.sizeBytes) }
+            scanForBar?.duplicateGroups?.forEach { g -> g.files.forEach { put(it.path, it.sizeBytes) } }
+        }
+    }
+    val selectedCount = uiState.selectedManualFilePaths.size
+    val selectedBytes = uiState.selectedManualFilePaths.sumOf { sizeLookupForBar[it] ?: 0L }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            top = 16.dp,
+            end = 16.dp,
+            bottom = if (selectedCount > 0) 96.dp else 16.dp
+        ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         if (uiState.isScanning || uiState.isCleaning) {
             item {
-                val context = LocalContext.current
-                var copiedLive by remember { mutableIntStateOf(0) }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -289,26 +330,6 @@ private fun DashboardTab(
                             fontFamily = FontFamily.Monospace,
                             color = Color(0xFF94A3B8)
                         )
-                        if (uiState.cleaningLastDetail.isNotBlank()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = uiState.cleaningLastDetail,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SkyAccent,
-                                maxLines = 3
-                            )
-                        }
-                        if (uiState.cleaningDebugLogs.isNotEmpty()) {
-                            Spacer(Modifier.height(10.dp))
-                            DebugConsoleBox(
-                                logs = uiState.cleaningDebugLogs.takeLast(8),
-                                copiedCounter = copiedLive,
-                                onCopy = {
-                                    copyToClipboard(context, onBuildDebugReport())
-                                    copiedLive++
-                                }
-                            )
-                        }
                     }
                 }
             }
@@ -318,7 +339,6 @@ private fun DashboardTab(
         if (!uiState.isCleaning && !statusMsg.isNullOrBlank()) {
             item {
                 val context = LocalContext.current
-                var copiedReport by remember { mutableIntStateOf(0) }
                 val fallbackPkgs = uiState.lastReport?.fallbackRequiredPackages.orEmpty()
                 val freedBytes = uiState.lastReport?.measuredFreedBytes ?: 0L
                 val hadOnlyFallbacks = (uiState.lastReport?.succeededCount ?: 1) == 0 && freedBytes == 0L && fallbackPkgs.isNotEmpty()
@@ -358,17 +378,6 @@ private fun DashboardTab(
                                 Text("Speichermanager", color = SkyAccent)
                             }
                         }
-                    }
-                    if (uiState.cleaningDebugLogs.isNotEmpty()) {
-                        Spacer(Modifier.height(10.dp))
-                        DebugConsoleBox(
-                            logs = uiState.cleaningDebugLogs.takeLast(12),
-                            copiedCounter = copiedReport,
-                            onCopy = {
-                                copyToClipboard(context, onBuildDebugReport())
-                                copiedReport++
-                            }
-                        )
                     }
                 }
             }
@@ -451,39 +460,272 @@ private fun DashboardTab(
         }
 
         uiState.scanResult?.let { scan ->
+            val selectableFiles = scan.files.filter { !it.isDirectory && !it.isExcluded }
+            val selectablePaths = selectableFiles.map { it.path }
+            val allFilesSelected = selectablePaths.isNotEmpty() && selectablePaths.all { it in uiState.selectedManualFilePaths }
+
             item {
-                Text(
-                    "Scan-Ergebnisse (${scan.files.size} Dateien, ${scan.duplicateGroups.size} Duplikatgruppen)",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = Color(0xFF94A3B8)
-                )
-            }
-            items(scan.files.take(25)) { file ->
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(SlateSurface, RoundedCornerShape(12.dp))
-                        .border(1.dp, Color(0xFF293347), RoundedCornerShape(12.dp))
-                        .padding(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(file.name, fontWeight = FontWeight.Medium, maxLines = 1)
+                    Text(
+                        text = "Scan-Ergebnisse (${scan.files.size} Dateien, ${scan.duplicateGroups.size} Duplikatgruppen)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color(0xFF94A3B8),
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (selectablePaths.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                if (allFilesSelected) onClearManualSelection()
+                                else onSelectAllManualFiles(selectablePaths)
+                            },
+                            enabled = !uiState.isCleaning && !uiState.isScanning
+                        ) {
+                            Text(
+                                text = if (allFilesSelected) "Keine wählen" else "Alle anhaken (${selectablePaths.size})",
+                                color = SkyAccent,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(scan.files, key = { it.path }) { file ->
+                val canSelect = !file.isDirectory && !file.isExcluded
+                val isChecked = file.path in uiState.selectedManualFilePaths
+                val shortPath = file.path
+                    .removePrefix("/storage/emulated/0/")
+                    .removePrefix("/sdcard/")
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            if (isChecked) Color(0xFF1A2538) else SlateSurface,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (isChecked) SkyAccent.copy(alpha = 0.65f) else Color(0xFF293347),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .clickable(enabled = canSelect && !uiState.isCleaning) {
+                            onToggleManualFile(file.path)
+                        }
+                        .padding(start = 6.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = isChecked,
+                        onCheckedChange = if (canSelect && !uiState.isCleaning) {
+                            { onToggleManualFile(file.path) }
+                        } else null,
+                        enabled = canSelect && !uiState.isCleaning,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = SkyAccent,
+                            uncheckedColor = Color(0xFF64748B),
+                            checkmarkColor = Color(0xFF0B0E14)
+                        )
+                    )
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
-                            "${file.category.displayName} · ${if (file.eligibleForSafeAutoClean) "Sicher" else "Nur manuelle Prüfung"}",
+                            text = file.name,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = shortPath,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF64748B),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${file.category.displayName} · ${if (file.eligibleForSafeAutoClean) "Sicher" else if (file.isDirectory) "Verzeichnis (geschützt)" else "Manuell auswählbar"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (file.eligibleForSafeAutoClean) EmeraldSafe else AmberReview
                         )
                     }
                     Text(
-                        formatBytes(file.sizeBytes),
+                        text = formatBytes(file.sizeBytes),
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
             }
+
+            if (scan.duplicateGroups.isNotEmpty()) {
+                val duplicateCopyPaths = scan.duplicateGroups.flatMap { group ->
+                    group.files.drop(1).map { it.path }
+                }
+                val allCopiesSelected = duplicateCopyPaths.isNotEmpty() && duplicateCopyPaths.all { it in uiState.selectedManualFilePaths }
+
+                item {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Duplikatgruppen (SHA-256 · ${scan.duplicateGroups.size} Gruppen)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color(0xFF94A3B8),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (duplicateCopyPaths.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    if (allCopiesSelected) {
+                                        duplicateCopyPaths.forEach { path ->
+                                            if (path in uiState.selectedManualFilePaths) onToggleManualFile(path)
+                                        }
+                                    } else {
+                                        onSelectAllManualFiles(duplicateCopyPaths)
+                                    }
+                                },
+                                enabled = !uiState.isCleaning
+                            ) {
+                                Text(
+                                    text = if (allCopiesSelected) "Kopien abwählen" else "Alle Kopien anhaken (${duplicateCopyPaths.size})",
+                                    color = AmberReview,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                items(scan.duplicateGroups, key = { it.sha256 }) { group ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SlateSurface, RoundedCornerShape(12.dp))
+                            .border(1.dp, Color(0xFF293347), RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "SHA-256 ${group.sha256.take(12)}… · Einsparung: ${formatBytes(group.potentialSavingsBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = SkyAccent
+                        )
+                        group.files.forEachIndexed { idx, dupFile ->
+                            val isOriginal = idx == 0
+                            val isChecked = dupFile.path in uiState.selectedManualFilePaths
+                            val relPath = dupFile.path
+                                .removePrefix("/storage/emulated/0/")
+                                .removePrefix("/sdcard/")
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !isOriginal && !uiState.isCleaning) {
+                                        onToggleManualFile(dupFile.path)
+                                    },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (isOriginal) {
+                                    Text(
+                                        text = "ORIG",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = EmeraldSafe,
+                                        modifier = Modifier.padding(horizontal = 8.dp)
+                                    )
+                                } else {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { onToggleManualFile(dupFile.path) },
+                                        enabled = !uiState.isCleaning,
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = AmberReview,
+                                            uncheckedColor = Color(0xFF64748B),
+                                            checkmarkColor = Color(0xFF0B0E14)
+                                        )
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = dupFile.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = relPath,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF64748B),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = formatBytes(dupFile.sizeBytes),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    if (selectedCount > 0 && !uiState.isCleaning) {
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .background(Color(0xFF2A1419), RoundedCornerShape(14.dp))
+                .border(1.dp, CrimsonBlocked.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "$selectedCount ausgewählt · ${formatBytes(selectedBytes)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFFEE2E2)
+                )
+                Text(
+                    text = "Löschen nach Dry-Run-Bestätigung",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFFCA5A5)
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onClearManualSelection) {
+                    Text("Leeren", color = Color(0xFFCBD5E1))
+                }
+                Button(
+                    onClick = onRequestManualDelete,
+                    enabled = !uiState.isScanning,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CrimsonBlocked,
+                        contentColor = Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.size(4.dp))
+                    Text("Löschen", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
     }
 }
 
@@ -671,7 +913,7 @@ private fun DiagnosticsAndSetupTab(
         if (debugLogs.isNotEmpty()) {
             item {
                 DebugConsoleBox(
-                    logs = debugLogs.takeLast(20),
+                    logs = debugLogs.takeLast(40),
                     copiedCounter = copiedDiag,
                     onCopy = {
                         copyToClipboard(context, onBuildDebugReport())
@@ -776,6 +1018,64 @@ private fun DryRunReviewDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Abbrechen", color = CrimsonBlocked) }
+        }
+    )
+}
+
+@Composable
+private fun ManualDeleteConfirmDialog(
+    paths: List<String>,
+    totalBytes: Long,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SlateSurface,
+        title = { Text("Ausgewählte Dateien löschen (Dry-Run)", fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Du löschst ${paths.size} manuell ausgewählte Datei(en) dauerhaft aus dem Benutzerspeicher. Systemverzeichnisse und App-Daten bleiben strikt geschützt.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFCBD5E1)
+                )
+                Text(
+                    text = "Geschätzte Freigabe: ${formatBytes(totalBytes)}",
+                    color = AmberReview,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+                HorizontalDivider(color = Color(0xFF293347))
+                paths.take(8).forEach { p ->
+                    val short = p.removePrefix("/storage/emulated/0/").removePrefix("/sdcard/")
+                    Text(
+                        text = "• $short",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (paths.size > 8) {
+                    Text(
+                        text = "… und ${paths.size - 8} weitere Dateien",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = CrimsonBlocked, contentColor = Color.White)
+            ) {
+                Text("${paths.size} Dateien löschen")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Abbrechen", color = Color(0xFF94A3B8)) }
         }
     )
 }

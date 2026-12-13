@@ -236,6 +236,42 @@ object FileSafetyGuard {
     }
 
     /**
+     * Validates an explicit user-confirmed manual file deletion.
+     * Still strictly forbids system partitions, Android/data, Android/obb, path traversal, and excluded paths.
+     */
+    fun isManualDeleteAllowed(
+        rawPath: String,
+        excludedPaths: Set<String> = emptySet()
+    ): Pair<Boolean, String> {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || trimmed.contains("..") || trimmed.contains('\u0000')) {
+            return false to "Ungültiger Pfad oder Path-Traversal blockiert."
+        }
+        val normalized = trimmed.replace("//", "/")
+        val lower = normalized.lowercase()
+
+        if (PROTECTED_SYSTEM_PREFIXES.any { lower == it || lower.startsWith("$it/") }) {
+            return false to "Geschütztes Systemverzeichnis darf auch manuell nicht gelöscht werden."
+        }
+        if (excludedPaths.any { ex ->
+                val normEx = ex.trim().lowercase().trimEnd('/')
+                normEx.isNotEmpty() && (lower == normEx || lower.startsWith("$normEx/"))
+            }
+        ) {
+            return false to "Datei befindet sich auf der konfigurierten Ausschlussliste."
+        }
+        val relativeUserPath = extractUserStorageRelativePath(lower)
+        if (relativeUserPath != null) {
+            if (relativeUserPath == "/android/data" || relativeUserPath.startsWith("/android/data/") ||
+                relativeUserPath == "/android/obb" || relativeUserPath.startsWith("/android/obb/")
+            ) {
+                return false to "App-Benutzerdaten (Android/data & Android/obb) sind strikt geschützt."
+            }
+        }
+        return true to "Manuelle Einzeldatei-Löschung nach Benutzerbestätigung erlaubt."
+    }
+
+    /**
      * Prevents symlink escape and ensures canonical path stays inside allowed storage root.
      */
     fun isSafeToDeleteFile(file: File, allowedRoot: File): Boolean {

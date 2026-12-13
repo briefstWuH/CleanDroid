@@ -368,6 +368,94 @@ class CleaningOrchestrator(
         )
     }
 
+    /**
+     * Executes explicit user-selected manual file deletions (e.g., APKs, unknown review files,
+     * trashed files, or duplicate copies) after Dry-Run confirmation.
+     * Strictly validates every single file against FileSafetyGuard (no directories, no symlinks,
+     * no system or Android/data paths) and measures real freed storage via StatFs.
+     */
+    suspend fun executeManualFileDeletion(
+        paths: List<String>,
+        excludedPaths: Set<String>,
+        onDetailedProgress: ((CleaningStepUpdate) -> Unit)? = null
+    ): CleaningExecutionReport = withContext(Dispatchers.IO) {
+        val startedAt = System.currentTimeMillis()
+        val beforeAvailable = storageMeter.availableBytes()
+        val logs = mutableListOf<String>()
+        var succeeded = 0
+        var failed = 0
+        var estimatedBytes = 0L
+        var lastDetail = "Starte manuelle Löschung…"
+        val total = paths.size
+
+        paths.forEachIndexed { index, rawPath ->
+            coroutineContext.ensureActive()
+            val file = File(rawPath)
+            val label = file.name.ifBlank { rawPath }
+            onDetailedProgress?.invoke(
+                CleaningStepUpdate(
+                    completed = index,
+                    total = total,
+                    currentLabel = label,
+                    succeeded = succeeded,
+                    failed = failed,
+                    lastDetail = lastDetail
+                )
+            )
+
+            val (allowed, reason) = FileSafetyGuard.isManualDeleteAllowed(file.absolutePath, excludedPaths)
+            val safeHandle = FileSafetyGuard.isSafeToDeleteFile(file, allowedStorageRoot)
+            if (allowed && safeHandle) {
+                val size = file.length()
+                estimatedBytes += size
+                if (file.delete()) {
+                    succeeded++
+                    lastDetail = "$label: Gelöscht (${formatBytes(size)})"
+                    logs.add("OK [Manuell gelöscht]: ${file.absolutePath} (${formatBytes(size)})")
+                } else {
+                    failed++
+                    lastDetail = "$label: Konnte nicht gelöscht werden (Berechtigung/Sperre)"
+                    logs.add("FEHLER [Nicht löschbar]: ${file.absolutePath}")
+                }
+            } else {
+                failed++
+                val blockReason = if (!allowed) reason else "Kein regulärer Dateipfad (Verzeichnis/Symlink/nicht vorhanden)"
+                lastDetail = "$label: Blockiert ($blockReason)"
+                logs.add("BLOCKIERT [Manuell]: ${file.absolutePath} ($blockReason)")
+            }
+
+            onDetailedProgress?.invoke(
+                CleaningStepUpdate(
+                    completed = index + 1,
+                    total = total,
+                    currentLabel = label,
+                    succeeded = succeeded,
+                    failed = failed,
+                    lastDetail = lastDetail
+                )
+            )
+        }
+
+        val afterAvailable = storageMeter.availableBytes()
+        val measuredFreed = (afterAvailable - beforeAvailable).coerceAtLeast(0L)
+        val finishedAt = System.currentTimeMillis()
+
+        CleaningExecutionReport(
+            planId = "manual-${UUID.randomUUID()}",
+            startedAtMillis = startedAt,
+            finishedAtMillis = finishedAt,
+            availableBeforeBytes = beforeAvailable,
+            availableAfterBytes = afterAvailable,
+            measuredFreedBytes = measuredFreed,
+            estimatedFreedBytes = estimatedBytes,
+            succeededCount = succeeded,
+            failedCount = failed,
+            fallbackRequiredPackages = emptyList(),
+            summary = "Manuell gelöscht: $succeeded Dateien ($failed übersprungen/blockiert), real freigegeben: ${formatBytes(measuredFreed)}",
+            logs = logs
+        )
+    }
+
     private fun formatBytes(bytes: Long): String {
         val mb = bytes / (1024.0 * 1024.0)
         return if (mb >= 1024.0) "%.2f GB".format(mb / 1024.0) else "%.1f MB".format(mb)

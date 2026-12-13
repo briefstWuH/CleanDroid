@@ -189,6 +189,28 @@ class CleaningOrchestratorTest {
         assertEquals(3, report.fallbackRequiredPackages.size)
     }
 
+    @Test
+    fun `manual deletion removes selected APKs and review files while blocking excluded paths`() = runTest {
+        val apkFile = File(tempFolder.root, "old-build.apk").apply { writeBytes(ByteArray(16_384)) }
+        val htmlFile = File(tempFolder.root, "slide.html").apply { writeBytes(ByteArray(8_192)) }
+        val excludedFile = File(tempFolder.root, "keep.apk").apply { writeBytes(ByteArray(4_096)) }
+
+        val orchestrator = createOrchestrator(
+            availableSequence = listOf(10_000_000L, 10_024_576L)
+        )
+        val report = orchestrator.executeManualFileDeletion(
+            paths = listOf(apkFile.absolutePath, htmlFile.absolutePath, excludedFile.absolutePath),
+            excludedPaths = setOf(excludedFile.absolutePath)
+        )
+
+        assertFalse(apkFile.exists())
+        assertFalse(htmlFile.exists())
+        assertTrue(excludedFile.exists())
+        assertEquals(2, report.succeededCount)
+        assertEquals(1, report.failedCount)
+        assertEquals(24_576L, report.measuredFreedBytes)
+    }
+
     private fun createOrchestrator(availableSequence: List<Long>): CleaningOrchestrator {
         var idx = 0
         val meter = object : StorageMeter {
