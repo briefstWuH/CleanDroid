@@ -42,6 +42,8 @@ data class CleanDroidUiState(
     val cleaningTotalCount: Int = 0,
     val cleaningSucceededCount: Int = 0,
     val cleaningFailedCount: Int = 0,
+    val cleaningElapsedSeconds: Int = 0,
+    val cleaningLiveFreedBytes: Long = 0L,
     val cleaningLastDetail: String = "",
     val cleaningDebugLogs: List<String> = emptyList(),
     val lastReport: CleaningExecutionReport? = null,
@@ -218,9 +220,11 @@ class CleanDroidViewModel(
             val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
             val managedPkgs = scan.apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
 
+            val beforeAvailableSnapshot = app.scannerEngine.measureAvailableDataBytes()
+            val cleanStartMs = System.currentTimeMillis()
             val headerLogs = listOf(
                 timestamped("START v${de.cleandroid.pro.BuildConfig.VERSION_NAME}(code=${de.cleandroid.pro.BuildConfig.VERSION_CODE}) · Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})"),
-                timestamped("Plan: ${plan.actions.size} Aktionen, ${plan.skippedItems.size} geschützt · Shizuku=${shizukuState.value.name} · Excl=${excludedPkgs.size} · Work=${managedPkgs.size}"),
+                timestamped("Plan: ${plan.actions.size} Aktionen, ${plan.skippedItems.size} geschützt · Shizuku=${shizukuState.value.name} · Excl=${excludedPkgs.size} · Work=${managedPkgs.size} · FreeBefore=${beforeAvailableSnapshot / (1024 * 1024)} MB"),
                 timestamped("Shizuku-Bind: ${app.shizukuBridge.lastBindDebugInfo}")
             )
 
@@ -233,11 +237,27 @@ class CleanDroidViewModel(
                     cleaningTotalCount = plan.actions.size,
                     cleaningSucceededCount = 0,
                     cleaningFailedCount = 0,
+                    cleaningElapsedSeconds = 0,
+                    cleaningLiveFreedBytes = 0L,
                     cleaningStatusText = "Verbinde Shizuku UserService…",
                     cleaningLastDetail = "Starte Dry-Run-Ausführung (${plan.actions.size} Elemente)…",
                     cleaningDebugLogs = headerLogs,
                     statusMessage = null
                 )
+            }
+
+            val tickerJob = launch {
+                while (true) {
+                    kotlinx.coroutines.delay(1_000L)
+                    val elapsedSec = ((System.currentTimeMillis() - cleanStartMs) / 1000L).toInt()
+                    val liveFreed = (app.scannerEngine.measureAvailableDataBytes() - beforeAvailableSnapshot).coerceAtLeast(0L)
+                    _uiState.update { state ->
+                        if (!state.isCleaning) state else state.copy(
+                            cleaningElapsedSeconds = elapsedSec,
+                            cleaningLiveFreedBytes = liveFreed
+                        )
+                    }
+                }
             }
 
             try {
@@ -251,11 +271,13 @@ class CleanDroidViewModel(
                         val fraction = if (update.total > 0) {
                             (update.completed.toFloat() / update.total.toFloat()).coerceIn(0f, 1f)
                         } else 1f
+                        val liveFreedNow = (app.scannerEngine.measureAvailableDataBytes() - beforeAvailableSnapshot).coerceAtLeast(0L)
+                        val liveFreedMb = liveFreedNow / (1024L * 1024L)
                         val newLogLine = when {
-                            !update.debugEntry.isNullOrBlank() -> timestamped(update.debugEntry)
+                            !update.debugEntry.isNullOrBlank() -> timestamped("${update.debugEntry} [StatFs +${liveFreedMb} MB]")
                             update.lastDetail.isNotBlank() && update.lastDetail != lastLoggedDetail -> {
                                 lastLoggedDetail = update.lastDetail
-                                timestamped("[${update.completed}/${update.total}] ${update.lastDetail} | ${app.shizukuBridge.lastBindDebugInfo}")
+                                timestamped("[${update.completed}/${update.total}] ${update.lastDetail} [StatFs +${liveFreedMb} MB]")
                             }
                             else -> null
                         }
@@ -266,6 +288,7 @@ class CleanDroidViewModel(
                                 cleaningTotalCount = update.total,
                                 cleaningSucceededCount = update.succeeded,
                                 cleaningFailedCount = update.failed,
+                                cleaningLiveFreedBytes = liveFreedNow,
                                 cleaningStatusText = "Bereinige (${update.completed}/${update.total}): ${update.currentLabel}",
                                 cleaningLastDetail = update.lastDetail,
                                 cleaningDebugLogs = if (newLogLine != null) {
@@ -301,6 +324,7 @@ class CleanDroidViewModel(
                     it.copy(
                         isCleaning = false,
                         cleaningProgressFraction = 1f,
+                        cleaningLiveFreedBytes = report.measuredFreedBytes,
                         lastReport = report,
                         statusMessage = report.summary
                     )
@@ -316,6 +340,8 @@ class CleanDroidViewModel(
                         statusMessage = "Fehler bei der Bereinigung: ${e.message}"
                     )
                 }
+            } finally {
+                tickerJob.cancel()
             }
         }
     }

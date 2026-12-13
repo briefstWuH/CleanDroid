@@ -25,8 +25,8 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub {
     constructor(context: Context) : super()
 
     companion object {
-        private const val PER_APP_TIMEOUT_SECONDS = 8L
-        private const val TRIM_CACHES_TIMEOUT_SECONDS = 20L
+        private const val PER_APP_TIMEOUT_SECONDS = 20L
+        private const val TRIM_CACHES_TIMEOUT_SECONDS = 90L
         private const val PROBE_TIMEOUT_SECONDS = 5L
     }
 

@@ -277,6 +277,13 @@ private fun DashboardTab(
                     if (uiState.isCleaning) {
                         Spacer(Modifier.height(8.dp))
                         Text(
+                            text = "Laufzeit: ${uiState.cleaningElapsedSeconds} s · Real freigegeben (live): ${formatBytes(uiState.cleaningLiveFreedBytes)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = EmeraldSafe
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
                             text = "OK: ${uiState.cleaningSucceededCount} · Übersprungen/Fallback: ${uiState.cleaningFailedCount} · ${(uiState.cleaningProgressFraction * 100).toInt()} %",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
@@ -313,7 +320,8 @@ private fun DashboardTab(
                 val context = LocalContext.current
                 var copiedReport by remember { mutableIntStateOf(0) }
                 val fallbackPkgs = uiState.lastReport?.fallbackRequiredPackages.orEmpty()
-                val hadOnlyFallbacks = (uiState.lastReport?.succeededCount ?: 1) == 0 && fallbackPkgs.isNotEmpty()
+                val freedBytes = uiState.lastReport?.measuredFreedBytes ?: 0L
+                val hadOnlyFallbacks = (uiState.lastReport?.succeededCount ?: 1) == 0 && freedBytes == 0L && fallbackPkgs.isNotEmpty()
                 val accentColor = if (hadOnlyFallbacks) AmberReview else EmeraldSafe
                 val bgColor = if (hadOnlyFallbacks) Color(0xFF271D0E) else Color(0xFF0E2419)
 

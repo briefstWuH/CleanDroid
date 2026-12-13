@@ -269,13 +269,18 @@ class CleaningOrchestrator(
                                         )
                                     )
                                     val (trimOk, trimOut) = cacheGateway.trimSystemCaches(SAFE_TRIM_TARGET_BYTES)
-                                    if (trimOk) {
+                                    val freedSoFar = (storageMeter.availableBytes() - beforeAvailable).coerceAtLeast(0L)
+                                    if (trimOk || freedSoFar >= 5L * 1024L * 1024L) {
                                         trimmedCachesGlobally = true
                                         succeeded += fallbackPackages.size
                                         failed = (failed - fallbackPackages.size).coerceAtLeast(0)
                                         fallbackPackages.clear()
-                                        lastDetail = "System-Cache-Trimming via Shizuku erfolgreich ($trimOut)"
-                                        logs.add("OK [Shizuku trim-caches]: $trimOut")
+                                        lastDetail = if (trimOk) {
+                                            "System-Cache-Trimming via Shizuku erfolgreich ($trimOut)"
+                                        } else {
+                                            "System-Cache-Trimming hat ${formatBytes(freedSoFar)} freigegeben (Hintergrund-Abschluss; $trimOut)"
+                                        }
+                                        logs.add("OK [Shizuku trim-caches]: ${formatBytes(freedSoFar)} freigegeben ($trimOut)")
                                     } else {
                                         shizukuCircuitBroken = true
                                         lastDetail = "Shizuku trim-caches fehlgeschlagen ($trimOut) – nativer Android-Fallback."
