@@ -49,6 +49,7 @@ data class CleanDroidUiState(
     val selectedManualFilePaths: Set<String> = emptySet(),
     val pendingManualDeletePaths: List<String>? = null,
     val selectedAppPackages: Set<String> = emptySet(),
+    val pendingGlobalTrimConfirm: Boolean = false,
     val lastReport: CleaningExecutionReport? = null,
     val diagnosticChecks: List<DiagnosticCheck> = emptyList(),
     val isRunningDiagnostics: Boolean = false,
@@ -430,6 +431,134 @@ class CleanDroidViewModel(
                 minCacheBytesOverride = 1L
             )
             _uiState.update { it.copy(pendingDryRunPlan = plan) }
+        }
+    }
+
+    fun requestGlobalTrimDryRun() {
+        _uiState.update { it.copy(pendingGlobalTrimConfirm = true) }
+    }
+
+    fun dismissGlobalTrimDialog() {
+        _uiState.update { it.copy(pendingGlobalTrimConfirm = false) }
+    }
+
+    fun confirmAndExecuteGlobalTrim() {
+        val scan = _uiState.value.scanResult
+        val hasManagedWorkProfile = scan?.apps?.any { it.isWorkProfileOrManaged } == true
+        if (hasManagedWorkProfile) {
+            _uiState.update {
+                it.copy(
+                    pendingGlobalTrimConfirm = false,
+                    statusMessage = "Globales Cache-Trimming blockiert: Arbeitsprofil/Unternehmens-Apps erkannt."
+                )
+            }
+            return
+        }
+
+        cleaningJob?.cancel()
+        cleaningJob = viewModelScope.launch {
+            val beforeSnapshot = app.scannerEngine.measureAvailableDataBytes()
+            val startMs = System.currentTimeMillis()
+            _uiState.update {
+                it.copy(
+                    pendingGlobalTrimConfirm = false,
+                    isCleaning = true,
+                    cleaningProgressFraction = 0f,
+                    cleaningCompletedCount = 0,
+                    cleaningTotalCount = 1,
+                    cleaningSucceededCount = 0,
+                    cleaningFailedCount = 0,
+                    cleaningElapsedSeconds = 0,
+                    cleaningLiveFreedBytes = 0L,
+                    cleaningStatusText = "System-Cache-Trimming via Shizuku…",
+                    cleaningLastDetail = "Führe cmd package trim-caches aus…",
+                    cleaningDebugLogs = listOf(
+                        timestamped("GLOBAL TRIM START (manuell bestätigt) · FreeBefore=${beforeSnapshot / (1024 * 1024)} MB")
+                    ),
+                    statusMessage = null
+                )
+            }
+
+            val tickerJob = launch {
+                while (true) {
+                    kotlinx.coroutines.delay(1_000L)
+                    val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
+                    val liveFreed = (app.scannerEngine.measureAvailableDataBytes() - beforeSnapshot).coerceAtLeast(0L)
+                    _uiState.update { s ->
+                        if (!s.isCleaning) s else s.copy(
+                            cleaningElapsedSeconds = elapsedSec,
+                            cleaningLiveFreedBytes = liveFreed
+                        )
+                    }
+                }
+            }
+
+            try {
+                val res = app.shizukuBridge.trimSystemCaches(500L * 1024L * 1024L * 1024L)
+                val afterSnapshot = app.scannerEngine.measureAvailableDataBytes()
+                val freedBytes = (afterSnapshot - beforeSnapshot).coerceAtLeast(0L)
+                val freedMb = freedBytes / (1024.0 * 1024.0)
+                val freedLabel = if (freedMb >= 1024.0) "%.2f GB".format(freedMb / 1024.0) else "%.1f MB".format(freedMb)
+                val summary = if (res.success || freedBytes >= 1024L * 1024L) {
+                    "System-Cache-Trimming abgeschlossen, real freigegeben: $freedLabel"
+                } else {
+                    "System-Cache-Trimming fehlgeschlagen (${res.output})"
+                }
+                appendDebugLog("GLOBAL TRIM ENDE: ok=${res.success} · $summary · out=${res.output}")
+
+                app.database.historyDao().insert(
+                    CleaningHistoryEntity(
+                        timestampMillis = System.currentTimeMillis(),
+                        triggerSource = "SHIZUKU_TRIM_CACHES",
+                        measuredFreedBytes = freedBytes,
+                        estimatedFreedBytes = freedBytes,
+                        itemsCleanedCount = if (res.success) 1 else 0,
+                        shizukuUsed = true,
+                        dryRunVerified = true,
+                        summary = summary
+                    )
+                )
+
+                _uiState.update {
+                    it.copy(
+                        isCleaning = false,
+                        cleaningProgressFraction = 1f,
+                        cleaningCompletedCount = 1,
+                        cleaningSucceededCount = if (res.success) 1 else 0,
+                        cleaningFailedCount = if (res.success) 0 else 1,
+                        cleaningLiveFreedBytes = freedBytes,
+                        selectedAppPackages = emptySet(),
+                        lastReport = CleaningExecutionReport(
+                            planId = "global-trim-${System.currentTimeMillis()}",
+                            startedAtMillis = startMs,
+                            finishedAtMillis = System.currentTimeMillis(),
+                            availableBeforeBytes = beforeSnapshot,
+                            availableAfterBytes = afterSnapshot,
+                            measuredFreedBytes = freedBytes,
+                            estimatedFreedBytes = freedBytes,
+                            succeededCount = if (res.success) 1 else 0,
+                            failedCount = if (res.success) 0 else 1,
+                            fallbackRequiredPackages = emptyList(),
+                            summary = summary,
+                            logs = listOf(res.output)
+                        ),
+                        statusMessage = summary
+                    )
+                }
+                startFullScan()
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isCleaning = false) }
+            } catch (e: Exception) {
+                appendDebugLog("GLOBAL TRIM EXCEPTION: ${e.javaClass.simpleName}: ${e.message}")
+                _uiState.update {
+                    it.copy(
+                        isCleaning = false,
+                        statusMessage = "Fehler beim System-Cache-Trimming: ${e.message}"
+                    )
+                }
+            } finally {
+                tickerJob.cancel()
+            }
         }
     }
 

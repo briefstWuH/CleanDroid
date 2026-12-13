@@ -165,6 +165,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     shizukuState = shizukuState,
                     onStartDryRun = { viewModel.prepareSafeOneClickDryRun() },
                     onCancelCleaning = { viewModel.cancelCleaning() },
+                    onRequestGlobalTrim = { viewModel.requestGlobalTrimDryRun() },
                     onToggleManualFile = { viewModel.toggleManualFileSelection(it) },
                     onSelectAllManualFiles = { viewModel.selectAllManualFiles(it) },
                     onClearManualSelection = { viewModel.clearManualFileSelection() },
@@ -172,10 +173,12 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 )
                 1 -> AppsTab(
                     uiState = uiState,
+                    shizukuState = shizukuState,
                     onToggleApp = { viewModel.toggleAppSelection(it) },
                     onSelectAllApps = { viewModel.selectAllApps(it) },
                     onClearAppSelection = { viewModel.clearAppSelection() },
                     onCleanSelectedApps = { viewModel.prepareSelectedAppsCacheDryRun() },
+                    onRequestGlobalTrim = { viewModel.requestGlobalTrimDryRun() },
                     onCancelCleaning = { viewModel.cancelCleaning() },
                     onExcludePackage = { pkg, name -> viewModel.addExclusion(pkg, "PACKAGE", name) },
                     onRemoveExclusion = { pkg -> viewModel.removeExclusion(pkg) }
@@ -220,6 +223,14 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
             onConfirm = { viewModel.confirmAndDeleteSelectedFiles() }
         )
     }
+    if (uiState.pendingGlobalTrimConfirm) {
+        val excludedCount = uiState.scanResult?.apps?.count { it.isExcluded } ?: 0
+        GlobalTrimConfirmDialog(
+            excludedCount = excludedCount,
+            onDismiss = { viewModel.dismissGlobalTrimDialog() },
+            onConfirm = { viewModel.confirmAndExecuteGlobalTrim() }
+        )
+    }
 }
 
 @Composable
@@ -228,6 +239,7 @@ private fun DashboardTab(
     shizukuState: ShizukuConnectionState,
     onStartDryRun: () -> Unit,
     onCancelCleaning: () -> Unit,
+    onRequestGlobalTrim: () -> Unit,
     onToggleManualFile: (String) -> Unit,
     onSelectAllManualFiles: (List<String>) -> Unit,
     onClearManualSelection: () -> Unit,
@@ -371,17 +383,27 @@ private fun DashboardTab(
                         color = Color(0xFFE2E8F0)
                     )
                     if (fallbackPkgs.isNotEmpty()) {
+                        val hasWorkProfile = uiState.scanResult?.apps?.any { it.isWorkProfileOrManaged } == true
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
                                 context.startActivity(PermissionHelper.createNativeAppDetailsIntent(fallbackPkgs.first()))
                             }) {
-                                Text("Top-App Cache-Dialog", color = SkyAccent)
+                                Text("App-Cache-Dialog", color = SkyAccent, maxLines = 1, softWrap = false)
                             }
-                            OutlinedButton(onClick = {
-                                context.startActivity(PermissionHelper.createNativeStorageManagerIntent())
-                            }) {
-                                Text("Speichermanager", color = SkyAccent)
+                            if (shizukuState == ShizukuConnectionState.CONNECTED_READY && !hasWorkProfile) {
+                                Button(
+                                    onClick = onRequestGlobalTrim,
+                                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldSafe, contentColor = Color(0xFF052E16))
+                                ) {
+                                    Text("Alle Caches trimmen", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                }
+                            } else {
+                                OutlinedButton(onClick = {
+                                    context.startActivity(PermissionHelper.createNativeStorageManagerIntent())
+                                }) {
+                                    Text("Speichermanager", color = SkyAccent, maxLines = 1, softWrap = false)
+                                }
                             }
                         }
                     }
@@ -738,10 +760,12 @@ private fun DashboardTab(
 @Composable
 private fun AppsTab(
     uiState: CleanDroidUiState,
+    shizukuState: ShizukuConnectionState,
     onToggleApp: (String) -> Unit,
     onSelectAllApps: (List<String>) -> Unit,
     onClearAppSelection: () -> Unit,
     onCleanSelectedApps: () -> Unit,
+    onRequestGlobalTrim: () -> Unit,
     onCancelCleaning: () -> Unit,
     onExcludePackage: (String, String) -> Unit,
     onRemoveExclusion: (String) -> Unit
@@ -843,25 +867,58 @@ private fun AppsTab(
             val appsStatusMsg = uiState.statusMessage
             if (!uiState.isCleaning && !appsStatusMsg.isNullOrBlank()) {
                 item {
+                    val fallbackPkgs = uiState.lastReport?.fallbackRequiredPackages.orEmpty()
+                    val freedBytes = uiState.lastReport?.measuredFreedBytes ?: 0L
+                    val hadOnlyFallbacks = (uiState.lastReport?.succeededCount ?: 1) == 0 && freedBytes < 1024L * 1024L && fallbackPkgs.isNotEmpty()
+                    val hasWorkProfile = rawApps.any { it.isWorkProfileOrManaged }
+                    val accentColor = if (hadOnlyFallbacks) AmberReview else EmeraldSafe
+                    val bgColor = if (hadOnlyFallbacks) Color(0xFF271D0E) else Color(0xFF0E2419)
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFF0E2419), RoundedCornerShape(14.dp))
-                            .border(1.dp, EmeraldSafe.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .background(bgColor, RoundedCornerShape(14.dp))
+                            .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                             .padding(12.dp)
                     ) {
                         Text(
-                            text = "Bereinigungsbericht",
+                            text = if (hadOnlyFallbacks) "Android 17: Einzel-Cache blockiert" else "Bereinigungsbericht",
                             style = MaterialTheme.typography.labelMedium,
-                            color = EmeraldSafe,
+                            color = accentColor,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = appsStatusMsg,
+                            text = if (hadOnlyFallbacks) {
+                                "Android 17 erlaubt ohne Root kein direktes Leeren interner Einzel-App-Caches (und bei aktiven Ausschlüssen wird globales Trimming geschützt pausiert). Nutze den Android-Dialog oder globales Shizuku-Trimming."
+                            } else {
+                                appsStatusMsg
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFE2E8F0)
                         )
+                        if (fallbackPkgs.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        context.startActivity(PermissionHelper.createNativeAppDetailsIntent(fallbackPkgs.first()))
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("App-Cache-Dialog", color = SkyAccent, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                                }
+                                if (shizukuState == ShizukuConnectionState.CONNECTED_READY && !hasWorkProfile) {
+                                    Button(
+                                        onClick = onRequestGlobalTrim,
+                                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldSafe, contentColor = Color(0xFF052E16)),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Alle Caches trimmen", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1421,6 +1478,46 @@ private fun ManualDeleteConfirmDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = CrimsonBlocked, contentColor = Color.White)
             ) {
                 Text("${paths.size} Dateien löschen")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Abbrechen", color = Color(0xFF94A3B8)) }
+        }
+    )
+}
+
+@Composable
+private fun GlobalTrimConfirmDialog(
+    excludedCount: Int,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SlateSurface,
+        title = { Text("Alle App-Caches global trimmen (Dry-Run)", fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Führt den offiziellen Shizuku-Befehl 'cmd package trim-caches' aus. Es werden ausschließlich App-Caches geleert – niemals Benutzerdaten, Logins, Fotos oder Datenbanken.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFCBD5E1)
+                )
+                if (excludedCount > 0) {
+                    Text(
+                        text = "Hinweis: Du hast aktuell $excludedCount ausgeschlossene App(s). Androids globales System-Trimming nimmt Ausschlüsse nicht aus (Userdaten bleiben aber 100 % unberührt).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmberReview
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = EmeraldSafe, contentColor = Color(0xFF052E16))
+            ) {
+                Text("Jetzt global trimmen")
             }
         },
         dismissButton = {

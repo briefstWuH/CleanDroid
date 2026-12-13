@@ -25,9 +25,10 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub {
     constructor(context: Context) : super()
 
     companion object {
-        private const val PER_APP_TIMEOUT_SECONDS = 6L
+        private const val PER_APP_TIMEOUT_SECONDS = 4L
         private const val TRIM_CACHES_TIMEOUT_SECONDS = 90L
         private const val PROBE_TIMEOUT_SECONDS = 5L
+        private const val MAX_EXTERNAL_CACHE_FILES = 10_000
     }
 
     override fun clearAppCacheOnly(packageName: String?): String {
@@ -37,7 +38,63 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub {
             return "EXIT:126|DENIED:${validation.reason}"
         }
         val argv = (validation as ShellCommandValidator.ValidationResult.Allowed).argv
-        return executeAllowlistedProcess(toDirectCmdArgv(argv), PER_APP_TIMEOUT_SECONDS)
+        val pmResult = executeAllowlistedProcess(toDirectCmdArgv(argv), PER_APP_TIMEOUT_SECONDS)
+        if (pmResult.startsWith("EXIT:0|")) {
+            return pmResult
+        }
+
+        // On Android 17 (SDK 37) non-root shell (UID 2000), `pm clear --cache-only` can hang/fail.
+        // Safely clean ONLY the app's external cache directories (Android/data/<pkg>/cache & code_cache),
+        // strictly never touching files/, databases/, shared_prefs/, or symlinks.
+        val (deletedCount, deletedBytes) = clearValidatedExternalCacheDirs(pkg)
+        if (deletedCount > 0) {
+            val mb = deletedBytes / (1024.0 * 1024.0)
+            val sizeLabel = if (mb >= 1.0) "%.1f MB".format(mb) else "${deletedBytes / 1024L} KB"
+            return "EXIT:0|Externer App-Cache bereinigt ($deletedCount Dateien, $sizeLabel; Android-interner Cache per pm clear blockiert)"
+        }
+        return "$pmResult · Kein externer Cache unter Android/data/$pkg/cache"
+    }
+
+    private fun clearValidatedExternalCacheDirs(validatedPkg: String): Pair<Int, Long> {
+        var deletedCount = 0
+        var deletedBytes = 0L
+        val cacheRoots = listOf(
+            java.io.File("/storage/emulated/0/Android/data/$validatedPkg/cache"),
+            java.io.File("/storage/emulated/0/Android/data/$validatedPkg/code_cache")
+        )
+        for (root in cacheRoots) {
+            if (!root.exists() || !root.isDirectory) continue
+            val canonicalRoot = runCatching { root.canonicalPath }.getOrNull() ?: continue
+            val normalizedRoot = runCatching { root.toPath().normalize().toString() }.getOrNull() ?: continue
+            if (canonicalRoot != normalizedRoot) continue
+
+            val stack = ArrayDeque<java.io.File>()
+            stack.add(root)
+            var visited = 0
+            while (stack.isNotEmpty() && visited < MAX_EXTERNAL_CACHE_FILES) {
+                val dir = stack.removeLast()
+                val children = dir.listFiles() ?: continue
+                for (child in children) {
+                    visited++
+                    if (visited > MAX_EXTERNAL_CACHE_FILES) break
+                    val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: continue
+                    val childNormalized = runCatching { child.toPath().normalize().toString() }.getOrNull() ?: continue
+                    if (childCanonical != childNormalized) continue
+                    if (!childCanonical.startsWith(canonicalRoot + java.io.File.separator)) continue
+
+                    if (child.isDirectory) {
+                        stack.add(child)
+                    } else if (child.isFile) {
+                        val size = child.length()
+                        if (child.delete()) {
+                            deletedCount++
+                            deletedBytes += size
+                        }
+                    }
+                }
+            }
+        }
+        return deletedCount to deletedBytes
     }
 
     override fun trimSystemCaches(targetBytes: Long): String {
