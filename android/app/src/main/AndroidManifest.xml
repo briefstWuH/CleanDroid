@@ -49,5 +49,19 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- Optionaler, streng auf Android-Einstellungen beschränkter Bedienungshilfe-Dienst für „Cache leeren“ ohne Root -->
+        <service
+            android:name=".accessibility.CacheAccessibilityService"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_cache_service" />
+        </service>
     </application>
 </manifest>

@@ -75,6 +75,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.cleandroid.pro.accessibility.AccessibilityCleanState
+import de.cleandroid.pro.accessibility.AccessibilityCleanTarget
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
 import de.cleandroid.pro.data.local.ExclusionRuleEntity
 import de.cleandroid.pro.domain.model.CleaningMethod
@@ -101,6 +103,7 @@ import java.util.Locale
 fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val shizukuState by viewModel.shizukuState.collectAsStateWithLifecycle()
+    val accessibilityState by viewModel.accessibilityState.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val totalFreed by viewModel.totalFreedBytes.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -196,11 +199,15 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 1 -> AppsTab(
                     uiState = uiState,
                     shizukuState = shizukuState,
+                    accessibilityState = accessibilityState,
                     exclusions = exclusions,
                     onToggleApp = { viewModel.toggleAppSelection(it) },
                     onSelectAllApps = { viewModel.selectAllApps(it) },
                     onClearAppSelection = { viewModel.clearAppSelection() },
                     onCleanSelectedApps = { viewModel.prepareSelectedAppsCacheDryRun() },
+                    onStartSelectedAccessibility = { viewModel.requestAccessibilityCacheDryRun() },
+                    onStartAllAccessibility = { viewModel.requestAllAppsAccessibilityDryRun() },
+                    onCancelAccessibility = { viewModel.cancelAccessibilityClean() },
                     onRequestGlobalTrim = { viewModel.requestGlobalTrimDryRun() },
                     onCancelCleaning = { viewModel.cancelCleaning() },
                     onExcludePackage = { pkg, name -> viewModel.addExclusion(pkg, "PACKAGE", name) },
@@ -211,6 +218,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     checks = uiState.diagnosticChecks,
                     debugLogs = uiState.cleaningDebugLogs,
                     shizukuState = shizukuState,
+                    isAccessibilityEnabled = uiState.isAccessibilityEnabled,
                     scheduleFrequency = settings.scheduleFrequency,
                     notificationsEnabled = settings.notificationsEnabled,
                     onRequestShizuku = { viewModel.requestShizukuPermission() },
@@ -259,6 +267,15 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
             excludedCount = excludedPackageCount,
             onDismiss = { viewModel.dismissGlobalTrimDialog() },
             onConfirm = { viewModel.confirmAndExecuteGlobalTrim() }
+        )
+    }
+
+    uiState.pendingAccessibilityTargets?.let { targets ->
+        AccessibilityDryRunDialog(
+            targets = targets,
+            isAccessibilityEnabled = uiState.isAccessibilityEnabled,
+            onDismiss = { viewModel.dismissAccessibilityDryRun() },
+            onConfirm = { viewModel.confirmAndStartAccessibilityClean() }
         )
     }
 }
@@ -836,11 +853,15 @@ private fun DashboardTab(
 private fun AppsTab(
     uiState: CleanDroidUiState,
     shizukuState: ShizukuConnectionState,
+    accessibilityState: AccessibilityCleanState,
     exclusions: List<ExclusionRuleEntity>,
     onToggleApp: (String) -> Unit,
     onSelectAllApps: (List<String>) -> Unit,
     onClearAppSelection: () -> Unit,
     onCleanSelectedApps: () -> Unit,
+    onStartSelectedAccessibility: () -> Unit,
+    onStartAllAccessibility: () -> Unit,
+    onCancelAccessibility: () -> Unit,
     onRequestGlobalTrim: () -> Unit,
     onCancelCleaning: () -> Unit,
     onExcludePackage: (String, String) -> Unit,
@@ -877,6 +898,7 @@ private fun AppsTab(
     val selectedApps = sortedApps.filter { it.packageName in uiState.selectedAppPackages }
     val selectedCount = selectedApps.size
     val selectedCacheBytes = selectedApps.sumOf { it.cacheBytes }
+    val isAnyCleaningActive = uiState.isCleaning || accessibilityState.isRunning
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -885,10 +907,67 @@ private fun AppsTab(
                 start = 16.dp,
                 top = 16.dp,
                 end = 16.dp,
-                bottom = if (selectedCount > 0) 96.dp else 16.dp
+                bottom = if (selectedCount > 0 && !isAnyCleaningActive) 128.dp else 16.dp
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (accessibilityState.isRunning) {
+                item {
+                    val progress = if (accessibilityState.totalCount > 0) {
+                        (accessibilityState.currentIndex.toFloat() / accessibilityState.totalCount.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF0E2419), RoundedCornerShape(14.dp))
+                            .border(1.dp, EmeraldSafe.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = EmeraldSafe
+                                )
+                                Text(
+                                    text = "Auto-Cache (${accessibilityState.currentIndex + 1}/${accessibilityState.totalCount}): ${accessibilityState.currentAppName}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(onClick = onCancelAccessibility) {
+                                Text("Abbrechen", color = CrimsonBlocked, maxLines = 1, softWrap = false)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = EmeraldSafe,
+                            trackColor = Color(0xFF1B2230)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Geleert: ${accessibilityState.cleanedCount} · Bereits leer: ${accessibilityState.alreadyEmptyCount} · Übersprungen: ${accessibilityState.skippedCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF86EFAC)
+                        )
+                    }
+                }
+            }
+
             if (uiState.isCleaning) {
                 item {
                     Column(
@@ -1118,10 +1197,10 @@ private fun AppsTab(
                         }
                     }
 
-                    if (shizukuState == ShizukuConnectionState.CONNECTED_READY && !hasWorkProfile && totalCleanableCache > 0L) {
+                    if (totalCleanableCache > 0L) {
                         Button(
-                            onClick = onRequestGlobalTrim,
-                            enabled = !uiState.isCleaning && !uiState.isScanning,
+                            onClick = onStartAllAccessibility,
+                            enabled = !isAnyCleaningActive && !uiState.isScanning,
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = EmeraldSafe,
@@ -1130,7 +1209,32 @@ private fun AppsTab(
                         ) {
                             Icon(Icons.Outlined.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("Alle App-Caches via Shizuku trimmen", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            Text(
+                                text = if (uiState.isAccessibilityEnabled) {
+                                    "Alle App-Caches automatisch leeren (ohne Root)"
+                                } else {
+                                    "Auto-Cache ohne Root einrichten & starten"
+                                },
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (shizukuState == ShizukuConnectionState.CONNECTED_READY && !hasWorkProfile && totalCleanableCache > 0L) {
+                        OutlinedButton(
+                            onClick = onRequestGlobalTrim,
+                            enabled = !isAnyCleaningActive && !uiState.isScanning,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Alle App-Caches via Shizuku trimmen",
+                                color = SkyAccent,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
@@ -1321,8 +1425,8 @@ private fun AppsTab(
             }
         }
 
-        if (selectedCount > 0 && !uiState.isCleaning) {
-            Row(
+        if (selectedCount > 0 && !isAnyCleaningActive) {
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
@@ -1330,44 +1434,62 @@ private fun AppsTab(
                     .background(Color(0xFF0E2419), RoundedCornerShape(14.dp))
                     .border(1.dp, EmeraldSafe.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "$selectedCount Apps · ${formatBytes(selectedCacheBytes)}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFFDCFCE7),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Nur App-Cache (Dry-Run)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF86EFAC),
-                        maxLines = 1
-                    )
-                }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = onClearAppSelection) {
-                        Text("Leeren", color = Color(0xFFCBD5E1), maxLines = 1, softWrap = false)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "$selectedCount Apps · ${formatBytes(selectedCacheBytes)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFDCFCE7),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Nur App-Cache (Dry-Run)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF86EFAC),
+                            maxLines = 1
+                        )
                     }
+                    TextButton(
+                        onClick = onClearAppSelection,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Auswahl leeren", color = Color(0xFFCBD5E1), style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Button(
-                        onClick = onCleanSelectedApps,
+                        onClick = onStartSelectedAccessibility,
                         enabled = !uiState.isScanning,
+                        modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = EmeraldSafe,
                             contentColor = Color(0xFF052E16)
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         Icon(Icons.Outlined.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.size(4.dp))
-                        Text("Cache löschen", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        Text("Auto-Cache", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onCleanSelectedApps,
+                        enabled = !uiState.isScanning,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text("Shizuku-Cache", color = SkyAccent, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -1380,6 +1502,7 @@ private fun DiagnosticsAndSetupTab(
     checks: List<DiagnosticCheck>,
     debugLogs: List<String>,
     shizukuState: ShizukuConnectionState,
+    isAccessibilityEnabled: Boolean,
     scheduleFrequency: ScheduleFrequency,
     notificationsEnabled: Boolean,
     onRequestShizuku: () -> Unit,
@@ -1437,6 +1560,34 @@ private fun DiagnosticsAndSetupTab(
                             ShizukuConnectionState.PERMISSION_REQUIRED -> "3. Shizuku-Berechtigung anfordern"
                             ShizukuConnectionState.CONNECTED_READY -> "3. Shizuku verbunden (CONNECTED_READY)"
                             else -> "3. Shizuku prüfen (${shizukuState.name})"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = { context.startActivity(PermissionHelper.createOwnAppInfoIntent(context)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "4a. App-Info öffnen (3-Punkte → Eingeschränkte Einstellungen)",
+                        maxLines = 2
+                    )
+                }
+                Button(
+                    onClick = { context.startActivity(PermissionHelper.createAccessibilitySettingsIntent()) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isAccessibilityEnabled) EmeraldSafe else SkyAccent,
+                        contentColor = Color(0xFF0B0E14)
+                    )
+                ) {
+                    Text(
+                        text = if (isAccessibilityEnabled) {
+                            "4b. Bedienungshilfe-Automatik aktiv ✓"
+                        } else {
+                            "4b. Bedienungshilfe-Automatik aktivieren (ohne Root)"
                         },
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1762,6 +1913,105 @@ private fun GlobalTrimConfirmDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldSafe, contentColor = Color(0xFF052E16))
             ) {
                 Text("Jetzt global trimmen")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Abbrechen", color = Color(0xFF94A3B8)) }
+        }
+    )
+}
+
+@Composable
+private fun AccessibilityDryRunDialog(
+    targets: List<AccessibilityCleanTarget>,
+    isAccessibilityEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val context = LocalContext.current
+    val totalEstimatedBytes = targets.sumOf { it.estimatedCacheBytes }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SlateSurface,
+        title = { Text("Auto-Cache ohne Root (Dry-Run)", fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Öffnet für ${targets.size} ausgewählte App(s) nacheinander die offizielle Android-App-Info und tippt ausschließlich auf „Speicher und Cache“ → „Cache leeren“.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFCBD5E1)
+                )
+                Text(
+                    text = "Geschätzter Cache: ${formatBytes(totalEstimatedBytes)}",
+                    color = EmeraldSafe,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = "Sicherheitsgarantie: „Speicherinhalt löschen“, „Daten löschen“, Logins, Arbeitsprofile und ausgeschlossene Apps sind strikt blockiert.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SkyAccent
+                )
+                HorizontalDivider(color = Color(0xFF293347))
+                targets.take(6).forEach { target ->
+                    Text(
+                        text = "• ${target.appName} (${formatBytes(target.estimatedCacheBytes)})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (targets.size > 6) {
+                    Text(
+                        text = "… und ${targets.size - 6} weitere Apps",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+                if (!isAccessibilityEnabled) {
+                    HorizontalDivider(color = Color(0xFF293347))
+                    Text(
+                        text = "Einmalige Einrichtung (Android 13–17 Sideload-Schutz):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AmberReview,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedButton(
+                        onClick = { context.startActivity(PermissionHelper.createOwnAppInfoIntent(context)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "1. App-Info → 3-Punkte → Eingeschränkte Einst.",
+                            color = AmberReview,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Button(
+                        onClick = { context.startActivity(PermissionHelper.createAccessibilitySettingsIntent()) },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = SkyAccent, contentColor = Color(0xFF0B0E14))
+                    ) {
+                        Text(
+                            text = "2. Bedienungshilfe „CleanDroid Pro“ aktivieren",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = isAccessibilityEnabled,
+                colors = ButtonDefaults.buttonColors(containerColor = EmeraldSafe, contentColor = Color(0xFF052E16))
+            ) {
+                Text("Auto-Cache starten (${targets.size})")
             }
         },
         dismissButton = {

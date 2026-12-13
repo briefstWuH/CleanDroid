@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuProvider
 import kotlin.coroutines.resume
 
 data class ShizukuExecutionResult(
@@ -88,9 +89,20 @@ class ShizukuBridge(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var lastBinderRequestMs: Long = 0L
+
     fun refreshConnectionState(): ShizukuConnectionState {
+        val installed = isShizukuAppInstalled()
+        if (installed && !Shizuku.pingBinder()) {
+            val now = System.currentTimeMillis()
+            if (now - lastBinderRequestMs > 3_000L) {
+                lastBinderRequestMs = now
+                runCatching { ShizukuProvider.requestBinderForNonProviderProcess(context) }
+            }
+        }
         val state = when {
-            !isShizukuAppInstalled() -> ShizukuConnectionState.NOT_INSTALLED
+            !installed -> ShizukuConnectionState.NOT_INSTALLED
             !Shizuku.pingBinder() -> ShizukuConnectionState.BINDER_NOT_RUNNING
             Shizuku.isPreV11() -> ShizukuConnectionState.UNSUPPORTED_VERSION
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED ->

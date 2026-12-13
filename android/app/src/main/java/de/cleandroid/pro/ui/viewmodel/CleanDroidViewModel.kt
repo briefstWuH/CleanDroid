@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import de.cleandroid.pro.CleanDroidApplication
+import de.cleandroid.pro.accessibility.AccessibilityCacheQueue
+import de.cleandroid.pro.accessibility.AccessibilityCleanState
+import de.cleandroid.pro.accessibility.AccessibilityCleanTarget
 import de.cleandroid.pro.data.local.CleanDroidSettings
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
 import de.cleandroid.pro.data.local.ExclusionRuleEntity
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -50,6 +54,8 @@ data class CleanDroidUiState(
     val pendingManualDeletePaths: List<String>? = null,
     val selectedAppPackages: Set<String> = emptySet(),
     val pendingGlobalTrimConfirm: Boolean = false,
+    val isAccessibilityEnabled: Boolean = false,
+    val pendingAccessibilityTargets: List<AccessibilityCleanTarget>? = null,
     val lastReport: CleaningExecutionReport? = null,
     val diagnosticChecks: List<DiagnosticCheck> = emptyList(),
     val isRunningDiagnostics: Boolean = false,
@@ -66,6 +72,7 @@ class CleanDroidViewModel(
     private var cleaningJob: Job? = null
 
     val shizukuState: StateFlow<ShizukuConnectionState> = app.shizukuBridge.connectionState
+    val accessibilityState: StateFlow<AccessibilityCleanState> = AccessibilityCacheQueue.state
 
     val history: StateFlow<List<CleaningHistoryEntity>> = app.database.historyDao()
         .observeAllHistory()
@@ -108,6 +115,54 @@ class CleanDroidViewModel(
     init {
         startFullScan()
         runDiagnostics()
+        viewModelScope.launch {
+            shizukuState.drop(1).collect {
+                runDiagnostics()
+            }
+        }
+        viewModelScope.launch {
+            accessibilityState.collect { accState ->
+                if (accState.lastFinishedReport != null) {
+                    val report = AccessibilityCacheQueue.consumeFinishedReport() ?: return@collect
+                    val freedMb = report.measuredFreedBytes / (1024.0 * 1024.0)
+                    val freedLabel = if (freedMb >= 1024.0) {
+                        String.format(java.util.Locale.GERMANY, "%.2f GB", freedMb / 1024.0)
+                    } else {
+                        String.format(java.util.Locale.GERMANY, "%.1f MB", freedMb)
+                    }
+                    val prefix = if (report.cancelled) "Auto-Cache abgebrochen" else "Auto-Cache abgeschlossen"
+                    val summary = "$prefix: ${report.cleanedCount} geleert, ${report.alreadyEmptyCount} bereits leer, ${report.skippedCount} übersprungen · Real freigegeben: $freedLabel"
+
+                    report.logs.forEach { appendDebugLog("AUTO-CACHE: $it") }
+                    appendDebugLog("AUTO-CACHE ENDE: $summary")
+
+                    app.database.historyDao().insert(
+                        CleaningHistoryEntity(
+                            timestampMillis = report.finishedAtMillis,
+                            triggerSource = "ACCESSIBILITY_AUTO",
+                            measuredFreedBytes = report.measuredFreedBytes,
+                            estimatedFreedBytes = report.estimatedFreedBytes,
+                            itemsCleanedCount = report.cleanedCount,
+                            shizukuUsed = false,
+                            dryRunVerified = true,
+                            summary = summary
+                        )
+                    )
+
+                    if (settings.value.notificationsEnabled && PermissionHelper.hasNotificationPermission(app)) {
+                        ScheduledCleanWorker.postCompletionNotification(app, report.measuredFreedBytes, report.cleanedCount)
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            selectedAppPackages = emptySet(),
+                            statusMessage = summary
+                        )
+                    }
+                    startFullScan()
+                }
+            }
+        }
     }
 
     private fun timestamped(line: String): String {
@@ -129,6 +184,7 @@ class CleanDroidViewModel(
         sb.appendLine("App: v${de.cleandroid.pro.BuildConfig.VERSION_NAME} (code=${de.cleandroid.pro.BuildConfig.VERSION_CODE}, debug=${de.cleandroid.pro.BuildConfig.DEBUG})")
         sb.appendLine("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
         sb.appendLine("Shizuku: ${shizukuState.value.name} · Bind: ${app.shizukuBridge.lastBindDebugInfo}")
+        sb.appendLine("Bedienungshilfe: enabled=${state.isAccessibilityEnabled} · connected=${accessibilityState.value.isServiceConnected} · running=${accessibilityState.value.isRunning}")
         sb.appendLine("Status: isCleaning=${state.isCleaning} · ${state.cleaningCompletedCount}/${state.cleaningTotalCount} · OK=${state.cleaningSucceededCount} · Fail/Fallback=${state.cleaningFailedCount}")
         if (!state.statusMessage.isNullOrBlank()) {
             sb.appendLine("Ergebnis: ${state.statusMessage}")
@@ -434,6 +490,78 @@ class CleanDroidViewModel(
         }
     }
 
+    fun requestAccessibilityCacheDryRun() {
+        val scan = _uiState.value.scanResult ?: return
+        val selectedPkgs = _uiState.value.selectedAppPackages
+        if (selectedPkgs.isEmpty()) return
+        val targets = scan.apps
+            .filter {
+                it.packageName in selectedPkgs &&
+                    !it.isExcluded &&
+                    !it.isWorkProfileOrManaged &&
+                    it.cacheBytes > 0L
+            }
+            .sortedByDescending { it.cacheBytes }
+            .map { AccessibilityCleanTarget(it.packageName, it.appName, it.cacheBytes) }
+        if (targets.isEmpty()) return
+        val enabled = PermissionHelper.isAccessibilityServiceEnabled(app)
+        _uiState.update {
+            it.copy(
+                isAccessibilityEnabled = enabled,
+                pendingAccessibilityTargets = targets
+            )
+        }
+    }
+
+    fun requestAllAppsAccessibilityDryRun() {
+        val scan = _uiState.value.scanResult ?: return
+        val targets = scan.apps
+            .filter { !it.isExcluded && !it.isWorkProfileOrManaged && it.cacheBytes > 0L }
+            .sortedByDescending { it.cacheBytes }
+            .map { AccessibilityCleanTarget(it.packageName, it.appName, it.cacheBytes) }
+        if (targets.isEmpty()) return
+        val enabled = PermissionHelper.isAccessibilityServiceEnabled(app)
+        _uiState.update {
+            it.copy(
+                isAccessibilityEnabled = enabled,
+                pendingAccessibilityTargets = targets
+            )
+        }
+    }
+
+    fun dismissAccessibilityDryRun() {
+        _uiState.update { it.copy(pendingAccessibilityTargets = null) }
+    }
+
+    fun confirmAndStartAccessibilityClean() {
+        val targets = _uiState.value.pendingAccessibilityTargets.orEmpty()
+        if (targets.isEmpty()) return
+        val enabled = PermissionHelper.isAccessibilityServiceEnabled(app)
+        if (!enabled) {
+            _uiState.update {
+                it.copy(
+                    isAccessibilityEnabled = false,
+                    statusMessage = "Bitte aktiviere zuerst die Bedienungshilfe-Automatik für CleanDroid Pro."
+                )
+            }
+            return
+        }
+        val beforeBytes = app.scannerEngine.measureAvailableDataBytes()
+        appendDebugLog("AUTO-CACHE START: ${targets.size} Apps · FreeBefore=${beforeBytes / (1024 * 1024)} MB · serviceConnected=${accessibilityState.value.isServiceConnected}")
+        _uiState.update {
+            it.copy(
+                isAccessibilityEnabled = true,
+                pendingAccessibilityTargets = null,
+                statusMessage = null
+            )
+        }
+        AccessibilityCacheQueue.startQueue(targets, beforeBytes)
+    }
+
+    fun cancelAccessibilityClean() {
+        AccessibilityCacheQueue.cancelQueue { app.scannerEngine.measureAvailableDataBytes() }
+    }
+
     fun requestGlobalTrimDryRun() {
         _uiState.update { it.copy(pendingGlobalTrimConfirm = true) }
     }
@@ -719,9 +847,16 @@ class CleanDroidViewModel(
 
     fun runDiagnostics() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isRunningDiagnostics = true) }
+            val accEnabled = PermissionHelper.isAccessibilityServiceEnabled(app)
+            _uiState.update { it.copy(isRunningDiagnostics = true, isAccessibilityEnabled = accEnabled) }
             val checks = app.diagnosticsEngine.runAllChecks()
-            _uiState.update { it.copy(isRunningDiagnostics = false, diagnosticChecks = checks) }
+            _uiState.update {
+                it.copy(
+                    isRunningDiagnostics = false,
+                    isAccessibilityEnabled = PermissionHelper.isAccessibilityServiceEnabled(app),
+                    diagnosticChecks = checks
+                )
+            }
         }
     }
 }

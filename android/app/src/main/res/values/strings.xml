@@ -3,4 +3,5 @@
     <string name="app_name">CleanDroid Pro</string>
     <string name="notification_channel_name">Speicherbereinigung</string>
     <string name="notification_channel_desc">Statusberichte nach abgeschlossener Bereinigung</string>
+    <string name="accessibility_service_description">Öffnet nach deiner Dry-Run-Bestätigung die Android-App-Info ausgewählter Apps und tippt ausschließlich auf „Speicher und Cache“ → „Cache leeren“ (niemals „Speicherinhalt löschen“). 100 % offline, ohne Root.</string>
 </resources>

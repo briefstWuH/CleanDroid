@@ -101,7 +101,25 @@ class DiagnosticsEngine(
             )
         )
 
-        // 6. Work profile isolation check
+        // 6. Optional Accessibility Auto-Cache Service check
+        val accessibilityEnabled = PermissionHelper.isAccessibilityServiceEnabled(context)
+        checks.add(
+            DiagnosticCheck(
+                id = "accessibility_cache_service",
+                title = "Bedienungshilfe-Automatik (Cache leeren ohne Root)",
+                passed = accessibilityEnabled,
+                detail = if (accessibilityEnabled) {
+                    "Aktiv – streng auf Android-Einstellungen (com.android.settings) beschränkt; tippt nur „Cache leeren“."
+                } else {
+                    "Inaktiv (optional) – aktiviert automatisches Leeren auch für aktive Apps wie AICore/Google ohne Root."
+                },
+                recommendation = if (!accessibilityEnabled) {
+                    "Einmalig: 4a) Eigene App-Info → 3-Punkte → „Eingeschränkte Einstellungen zulassen“, dann 4b) Bedienungshilfe aktivieren."
+                } else null
+            )
+        )
+
+        // 7. Work profile isolation check
         val userManager = context.getSystemService(UserManager::class.java)
         val profileCount = userManager?.userProfiles?.size ?: 1
         checks.add(
