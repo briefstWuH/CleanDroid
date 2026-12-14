@@ -539,7 +539,7 @@ class CacheAccessibilityService : AccessibilityService() {
         private const val MIN_STORAGE_SETTLE_MS = 220L
         private const val COMPUTE_GRACE_MS = 1_300L
         private const val POLL_INTERVAL_MS = 200L
-        private const val POST_CLICK_SETTLE_MS = 550L
+        private const val POST_CLICK_SETTLE_MS = 850L
         private const val BETWEEN_APPS_DELAY_MS = 140L
         private const val PER_APP_WATCHDOG_MS = 6_000L
     }

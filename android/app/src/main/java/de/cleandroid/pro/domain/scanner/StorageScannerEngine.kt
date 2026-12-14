@@ -135,6 +135,50 @@ class StorageScannerEngine(private val context: Context) {
         )
     }
 
+    /**
+     * Fast refresh of StatFs + StorageStatsManager per-app cache sizes without re-walking external storage.
+     * Used immediately on ON_RESUME after returning from Android App-Info or Auto-Cache.
+     */
+    suspend fun refreshAppCachesOnly(
+        previous: FullScanResult,
+        excludedPackages: Set<String>,
+        excludeWorkProfile: Boolean
+    ): FullScanResult = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val totalBytes = measureTotalDataBytes()
+        val availableBytes = measureAvailableDataBytes()
+        val usedBytes = (totalBytes - availableBytes).coerceAtLeast(0L)
+        val warnings = mutableListOf<String>()
+
+        val apps = scanInstalledApps(
+            excludedPackages = excludedPackages,
+            excludeWorkProfile = excludeWorkProfile,
+            warnings = warnings
+        )
+
+        val safeFileBytes = previous.files
+            .filter { it.eligibleForSafeAutoClean }
+            .sumOf { it.sizeBytes }
+        val safeCacheBytes = apps
+            .filter { it.cacheCleanable }
+            .sumOf { it.cacheBytes }
+        val reviewBytes = previous.files
+            .filter { !it.eligibleForSafeAutoClean && !it.isProtected && !it.isExcluded }
+            .sumOf { it.sizeBytes } + previous.duplicateGroups.sumOf { it.potentialSavingsBytes }
+
+        previous.copy(
+            timestampMillis = now,
+            storageOverview = StorageOverview(
+                totalBytes = totalBytes,
+                usedBytes = usedBytes,
+                availableBytes = availableBytes,
+                safeReclaimableBytes = safeFileBytes + safeCacheBytes,
+                reviewableBytes = reviewBytes
+            ),
+            apps = apps.sortedByDescending { it.totalBytes }
+        )
+    }
+
     private suspend fun scanInstalledApps(
         excludedPackages: Set<String>,
         excludeWorkProfile: Boolean,

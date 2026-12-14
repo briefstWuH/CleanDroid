@@ -110,10 +110,21 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
     val exclusions by viewModel.exclusions.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    var wasPaused by remember { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshShizukuState()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    wasPaused = true
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.refreshShizukuState()
+                    if (wasPaused) {
+                        wasPaused = false
+                        viewModel.refreshAppCachesFast(delayMs = 350L, followUpDelayMs = 1_400L)
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

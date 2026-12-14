@@ -70,6 +70,8 @@ class CleanDroidViewModel(
     val uiState: StateFlow<CleanDroidUiState> = _uiState.asStateFlow()
 
     private var cleaningJob: Job? = null
+    private var scanJob: Job? = null
+    private var appRefreshJob: Job? = null
 
     val shizukuState: StateFlow<ShizukuConnectionState> = app.shizukuBridge.connectionState
     val accessibilityState: StateFlow<AccessibilityCleanState> = AccessibilityCacheQueue.state
@@ -159,7 +161,8 @@ class CleanDroidViewModel(
                             statusMessage = summary
                         )
                     }
-                    startFullScan()
+                    // Refresh app caches quickly, then once more after installd finishes flushing StorageStatsManager
+                    refreshAppCachesFast(delayMs = 450L, followUpDelayMs = 1_600L)
                 }
             }
         }
@@ -207,9 +210,10 @@ class CleanDroidViewModel(
         return sb.toString()
     }
 
-    fun startFullScan() {
-        if (_uiState.value.isScanning) return
-        viewModelScope.launch {
+    fun startFullScan(forceRestart: Boolean = false) {
+        if (_uiState.value.isScanning && !forceRestart) return
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isScanning = true,
@@ -239,6 +243,44 @@ class CleanDroidViewModel(
                     pendingManualDeletePaths = null,
                     selectedAppPackages = emptySet()
                 )
+            }
+        }
+    }
+
+    /**
+     * Fast refresh of per-app cache sizes via StorageStatsManager (e.g. after returning from
+     * Android App-Info dialog or completing Auto-Cache), without re-scanning all external files.
+     */
+    fun refreshAppCachesFast(delayMs: Long = 0L, followUpDelayMs: Long = 0L) {
+        if (_uiState.value.isScanning || _uiState.value.isCleaning) return
+        val existing = _uiState.value.scanResult ?: run {
+            startFullScan()
+            return
+        }
+        appRefreshJob?.cancel()
+        appRefreshJob = viewModelScope.launch {
+            if (delayMs > 0L) {
+                kotlinx.coroutines.delay(delayMs)
+            }
+            suspend fun runPass(base: FullScanResult): FullScanResult {
+                val rules = app.database.exclusionDao().getAllRulesSnapshot()
+                val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
+                val currentSettings = app.settingsRepository.currentSettings()
+                return app.scannerEngine.refreshAppCachesOnly(
+                    previous = base,
+                    excludedPackages = excludedPkgs,
+                    excludeWorkProfile = currentSettings.excludeWorkProfileByDefault
+                )
+            }
+
+            val updatedFirst = runPass(existing)
+            _uiState.update { it.copy(scanResult = updatedFirst) }
+
+            if (followUpDelayMs > 0L) {
+                kotlinx.coroutines.delay(followUpDelayMs)
+                val latest = _uiState.value.scanResult ?: updatedFirst
+                val updatedSecond = runPass(latest)
+                _uiState.update { it.copy(scanResult = updatedSecond) }
             }
         }
     }
