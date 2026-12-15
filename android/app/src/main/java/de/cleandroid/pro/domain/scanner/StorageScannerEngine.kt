@@ -288,9 +288,7 @@ class StorageScannerEngine(private val context: Context) {
         while (stack.isNotEmpty()) {
             coroutineContext.ensureActive()
             val current = stack.removeLast()
-            val normalizedLower = current.absolutePath.lowercase()
-
-            if (normalizedLower.endsWith("/android/data") || normalizedLower.endsWith("/android/obb")) {
+            if (FileSafetyGuard.isProtectedPersonalDirectory(current.absolutePath)) {
                 continue
             }
 
@@ -298,6 +296,9 @@ class StorageScannerEngine(private val context: Context) {
             for (child in children) {
                 coroutineContext.ensureActive()
                 if (child.isDirectory) {
+                    if (FileSafetyGuard.isProtectedPersonalDirectory(child.absolutePath)) {
+                        continue
+                    }
                     // Skip hidden system/trash markers and symlinks
                     val isSymlink = runCatching {
                         child.canonicalPath != child.toPath().normalize().toString()
@@ -305,6 +306,11 @@ class StorageScannerEngine(private val context: Context) {
                     if (!isSymlink) {
                         stack.add(child)
                     }
+                    continue
+                }
+
+                // Never include personal photos, videos, documents, or messenger backups in cleanup/duplicate lists
+                if (FileSafetyGuard.isPersonalMediaOrBackup(child.absolutePath)) {
                     continue
                 }
 
@@ -319,8 +325,13 @@ class StorageScannerEngine(private val context: Context) {
                     oldApkAgeMillis = oldApkAgeMillis
                 )
 
-                // Collect duplicate candidates across non-excluded user files >= 16 KB
-                if (size >= 16L * 1024L && !excludedPaths.any { child.absolutePath.startsWith(it, ignoreCase = true) }) {
+                // Never surface protected files (active downloads, excluded paths, or protected media)
+                if (verdict.isProtected && verdict.category != ScanCategory.OLD_APK) {
+                    continue
+                }
+
+                // Collect duplicate candidates ONLY across non-protected non-media files >= 16 KB
+                if (!verdict.isProtected && size >= 16L * 1024L && !excludedPaths.any { child.absolutePath.startsWith(it, ignoreCase = true) }) {
                     duplicateCandidates.add(child)
                 }
 

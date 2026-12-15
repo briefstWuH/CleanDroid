@@ -567,9 +567,34 @@ private fun DashboardTab(
             } else {
                 scan.files.filter { it.category == activeFilter }
             }
-            val selectableFiles = filteredFiles.filter { !it.isDirectory && !it.isExcluded }
+            val selectableFiles = filteredFiles.filter {
+                !it.isDirectory && !it.isExcluded && (!it.isProtected || it.category == ScanCategory.OLD_APK)
+            }
             val selectablePaths = selectableFiles.map { it.path }
             val allFilesSelected = selectablePaths.isNotEmpty() && selectablePaths.all { it in uiState.selectedManualFilePaths }
+
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0E2419), RoundedCornerShape(12.dp))
+                        .border(1.dp, EmeraldSafe.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Medien- & Backup-Schutz aktiv",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = EmeraldSafe,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Fotos, Videos (DCIM/Pictures/Movies), Dokumente, Musik & WhatsApp-Backups werden strikt geschützt und nie zum Löschen angeboten.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFCBD5E1)
+                    )
+                }
+            }
 
             item {
                 Row(
@@ -578,7 +603,7 @@ private fun DashboardTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Scan-Ergebnisse (${filteredFiles.size} Dateien, ${scan.duplicateGroups.size} Duplikatgruppen)",
+                        text = "Bereinigbare Dateien (${filteredFiles.size}, ${scan.duplicateGroups.size} Duplikatgruppen)",
                         style = MaterialTheme.typography.titleSmall,
                         color = Color(0xFF94A3B8),
                         modifier = Modifier.weight(1f)
@@ -626,7 +651,7 @@ private fun DashboardTab(
             }
 
             items(filteredFiles, key = { it.path }) { file ->
-                val canSelect = !file.isDirectory && !file.isExcluded
+                val canSelect = !file.isDirectory && !file.isExcluded && (!file.isProtected || file.category == ScanCategory.OLD_APK)
                 val isChecked = file.path in uiState.selectedManualFilePaths
                 val shortPath = file.path
                     .removePrefix("/storage/emulated/0/")

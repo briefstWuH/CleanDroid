@@ -81,4 +81,24 @@ class FileSafetyGuardTest {
         assertEquals(ScanCategory.UNKNOWN_REVIEW, unknown.category)
         assertFalse(unknown.autoCleanAllowed)
     }
+
+    @Test
+    fun `blocks personal camera videos photos and whatsapp crypt14 backups even from manual delete`() {
+        val dcimVideo = "/storage/emulated/0/DCIM/Camera/PXL_20261215_052701720.mp4"
+        val dcimPhoto = "/storage/emulated/0/DCIM/Camera/PXL_20261214_092806680.jpg"
+        val whatsappDb = "/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Databases/msgstore.db.crypt14"
+        val downloadVideo = "/storage/emulated/0/Download/urlaub_2026.mp4"
+        val downloadApk = "/storage/emulated/0/Download/cleandroid-v1.2.5-b32.apk"
+
+        listOf(dcimVideo, dcimPhoto, whatsappDb, downloadVideo).forEach { protectedPath ->
+            assertTrue("Expected $protectedPath to be personal media/backup", FileSafetyGuard.isPersonalMediaOrBackup(protectedPath))
+            val verdict = FileSafetyGuard.evaluatePath(protectedPath, 150_000_000L, thirtyDaysMs)
+            assertTrue("Expected $protectedPath to be protected", verdict.isProtected)
+            assertFalse("Expected $protectedPath to disallow auto-clean", verdict.autoCleanAllowed)
+            assertFalse("Expected $protectedPath to block manual delete", FileSafetyGuard.isManualDeleteAllowed(protectedPath).first)
+        }
+
+        assertFalse(FileSafetyGuard.isPersonalMediaOrBackup(downloadApk))
+        assertTrue(FileSafetyGuard.isManualDeleteAllowed(downloadApk).first)
+    }
 }

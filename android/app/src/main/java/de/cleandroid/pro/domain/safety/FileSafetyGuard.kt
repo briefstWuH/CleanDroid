@@ -8,10 +8,11 @@ import java.io.File
  *
  * Invariants:
  * - Never deletes system directories (/system, /vendor, /data, /apex, /proc, /sys, /dev, /oem, /product).
- * - Never auto-deletes personal media or documents (DCIM, Pictures, Movies, Documents, Music, Recordings).
+ * - Strictly shields personal media, camera folders, documents, and messenger backups
+ *   (DCIM, Pictures, Movies, Documents, Music, Recordings, WhatsApp Databases/Media, Signal, Telegram).
  * - Never deletes Android/data or Android/obb app private user data.
  * - Rejects path traversal ("..") and symlinks pointing outside user storage.
- * - Unknown files are strictly marked manualReviewOnly.
+ * - Unknown non-media files are strictly marked manualReviewOnly.
  */
 object FileSafetyGuard {
 
@@ -45,16 +46,41 @@ object FileSafetyGuard {
         "/alarms",
         "/ringtones",
         "/notifications",
+        "/whatsapp/databases",
+        "/whatsapp/backups",
+        "/whatsapp/media",
+        "/signal",
+        "/telegram",
         "/android/data",
         "/android/obb"
     )
 
+    private val PROTECTED_PATH_SEGMENTS = listOf(
+        "/whatsapp/databases",
+        "/whatsapp/backups",
+        "/whatsapp/media",
+        "/whatsapp images",
+        "/whatsapp video",
+        "/whatsapp voice notes",
+        "/whatsapp audio",
+        "/whatsapp documents",
+        "/signal/backups",
+        "/telegram images",
+        "/telegram video",
+        "/telegram documents"
+    )
+
     private val PERSONAL_MEDIA_EXTENSIONS = setOf(
-        "jpg", "jpeg", "png", "webp", "heic", "heif", "dng", "raw", "gif",
-        "mp4", "mkv", "mov", "avi", "webm", "3gp",
-        "mp3", "flac", "wav", "ogg", "m4a", "opus",
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "txt", "md", "csv", "epub",
-        "kdbx", "key", "pem", "p12", "vcf", "ics", "db", "sqlite", "sqlite3"
+        // Photos & RAW camera images
+        "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "dng", "raw", "arw", "cr2", "nef", "gif",
+        // Videos
+        "mp4", "mkv", "mov", "m4v", "avi", "webm", "3gp", "ts",
+        // Audio & Voice recordings
+        "mp3", "flac", "wav", "ogg", "m4a", "opus", "aac", "wma",
+        // Documents & E-Books
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "txt", "md", "csv", "rtf", "epub",
+        // Keys, Contacts, Calendars, Databases & Encrypted Messenger Backups (WhatsApp/Signal)
+        "kdbx", "key", "pem", "p12", "vcf", "ics", "db", "sqlite", "sqlite3", "crypt12", "crypt14", "crypt15"
     )
 
     private val SAFE_TEMP_EXTENSIONS = setOf(
@@ -74,6 +100,40 @@ object FileSafetyGuard {
         val autoCleanAllowed: Boolean,
         val reason: String
     )
+
+    /**
+     * Returns true if a directory path belongs to protected personal media, documents,
+     * app-private data, or messenger backup/media folders that should never be scanned for deletion.
+     */
+    fun isProtectedPersonalDirectory(rawPath: String): Boolean {
+        val normalized = rawPath.trim().replace("//", "/").lowercase()
+        val relativeUserPath = extractUserStorageRelativePath(normalized)
+        if (relativeUserPath != null) {
+            if (PROTECTED_PERSONAL_SUBDIRS.any { sub ->
+                    relativeUserPath == sub || relativeUserPath.startsWith("$sub/")
+                }
+            ) {
+                return true
+            }
+        }
+        return PROTECTED_PATH_SEGMENTS.any { seg ->
+            normalized.endsWith(seg) || normalized.contains("$seg/")
+        }
+    }
+
+    /**
+     * Returns true if a file is a personal photo, video, audio file, document, database,
+     * or encrypted messenger backup — either by directory or by file extension.
+     */
+    fun isPersonalMediaOrBackup(rawPath: String): Boolean {
+        val normalized = rawPath.trim().replace("//", "/")
+        if (isProtectedPersonalDirectory(normalized)) return true
+        val fileName = normalized.substringAfterLast('/')
+        val lowerName = fileName.lowercase()
+        if (lowerName.startsWith("msgstore") && lowerName.contains(".db")) return true
+        val extension = fileName.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+        return extension in PERSONAL_MEDIA_EXTENSIONS
+    }
 
     fun evaluatePath(
         rawPath: String,
@@ -109,39 +169,8 @@ object FileSafetyGuard {
             )
         }
 
-        // 2. Must reside inside accessible external/emulated user storage (or test temp dir when unit testing)
-        val relativeUserPath = extractUserStorageRelativePath(lower)
-        if (relativeUserPath != null) {
-            // Check user-configured exclusion paths
-            if (excludedPaths.any { ex ->
-                    val normEx = ex.trim().lowercase().trimEnd('/')
-                    normEx.isNotEmpty() && (lower == normEx || lower.startsWith("$normEx/"))
-                }
-            ) {
-                return PathVerdict(
-                    normalizedPath = normalized,
-                    isProtected = true,
-                    category = ScanCategory.UNKNOWN_REVIEW,
-                    autoCleanAllowed = false,
-                    reason = "Pfad befindet sich auf der konfigurierten Ausschlussliste."
-                )
-            }
-
-            // Protect personal directories and Android/data + Android/obb
-            if (PROTECTED_PERSONAL_SUBDIRS.any { sub ->
-                    relativeUserPath == sub || relativeUserPath.startsWith("$sub/")
-                }
-            ) {
-                val isLarge = fileSizeBytes >= largeFileThresholdBytes
-                return PathVerdict(
-                    normalizedPath = normalized,
-                    isProtected = true,
-                    category = if (isLarge) ScanCategory.LARGE_FILE else ScanCategory.UNKNOWN_REVIEW,
-                    autoCleanAllowed = false,
-                    reason = "Persönliches oder App-Daten-Verzeichnis – niemals automatisch löschbar."
-                )
-            }
-        } else if (excludedPaths.any { ex ->
+        // 2. Check user-configured exclusion paths
+        if (excludedPaths.any { ex ->
                 val normEx = ex.trim().lowercase().trimEnd('/')
                 normEx.isNotEmpty() && (lower == normEx || lower.startsWith("$normEx/"))
             }
@@ -155,22 +184,32 @@ object FileSafetyGuard {
             )
         }
 
-        val fileName = normalized.substringAfterLast('/')
-        val extension = fileName.substringAfterLast('.', missingDelimiterValue = "").lowercase()
-
-        // 3. Never auto-delete personal media, documents, keys, or databases regardless of folder
-        if (extension in PERSONAL_MEDIA_EXTENSIONS) {
-            val isLarge = fileSizeBytes >= largeFileThresholdBytes
+        // 3. Strictly protect personal directories, messenger backups, and Android/data + Android/obb
+        if (isProtectedPersonalDirectory(normalized)) {
             return PathVerdict(
                 normalizedPath = normalized,
                 isProtected = true,
-                category = if (isLarge) ScanCategory.LARGE_FILE else ScanCategory.UNKNOWN_REVIEW,
+                category = ScanCategory.UNKNOWN_REVIEW,
                 autoCleanAllowed = false,
-                reason = "Persönliche Medien-, Dokument- oder Datenbankdatei (.$extension) – nur manuelle Prüfung."
+                reason = "Persönliches Medien-, Dokument- oder Messenger-Backup-Verzeichnis – strikt geschützt."
             )
         }
 
-        // 4. Incomplete downloads in Download/ older than 24h
+        val fileName = normalized.substringAfterLast('/')
+        val extension = fileName.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+
+        // 4. Strictly protect personal media, documents, keys, databases & WhatsApp backups regardless of folder
+        if (isPersonalMediaOrBackup(normalized)) {
+            return PathVerdict(
+                normalizedPath = normalized,
+                isProtected = true,
+                category = ScanCategory.UNKNOWN_REVIEW,
+                autoCleanAllowed = false,
+                reason = "Persönliche Medien-, Dokument- oder Backup-Datei (.$extension) – strikt geschützt."
+            )
+        }
+
+        // 5. Incomplete downloads in Download/ older than 24h
         val inDownloadDir = lower.contains("/download/") || lower.contains("/downloads/")
         if (inDownloadDir && extension in INCOMPLETE_DOWNLOAD_EXTENSIONS) {
             val safeToClean = ageMillis >= incompleteDownloadMinAgeMillis
@@ -187,7 +226,7 @@ object FileSafetyGuard {
             )
         }
 
-        // 5. Old APK installers
+        // 6. Old APK installers
         if (extension in APK_EXTENSIONS) {
             val isOld = ageMillis >= oldApkAgeMillis
             return PathVerdict(
@@ -203,7 +242,7 @@ object FileSafetyGuard {
             )
         }
 
-        // 6. Temporary / log / cache files
+        // 7. Temporary / log / cache files
         if (extension in SAFE_TEMP_EXTENSIONS || fileName.equals("thumbs.db", ignoreCase = true)) {
             return PathVerdict(
                 normalizedPath = normalized,
@@ -214,18 +253,18 @@ object FileSafetyGuard {
             )
         }
 
-        // 7. Large files (always manual review)
+        // 8. Large non-media files (manual review only)
         if (fileSizeBytes >= largeFileThresholdBytes) {
             return PathVerdict(
                 normalizedPath = normalized,
                 isProtected = false,
                 category = ScanCategory.LARGE_FILE,
                 autoCleanAllowed = false,
-                reason = "Große Datei ab ${largeFileThresholdBytes / (1024 * 1024)} MB – ausschließlich manuelle Prüfung."
+                reason = "Große Nicht-Medien-Datei ab ${largeFileThresholdBytes / (1024 * 1024)} MB – ausschließlich manuelle Prüfung."
             )
         }
 
-        // 8. Unknown files are NEVER auto-deleted
+        // 9. Unknown non-media files are NEVER auto-deleted
         return PathVerdict(
             normalizedPath = normalized,
             isProtected = false,
@@ -237,7 +276,8 @@ object FileSafetyGuard {
 
     /**
      * Validates an explicit user-confirmed manual file deletion.
-     * Still strictly forbids system partitions, Android/data, Android/obb, path traversal, and excluded paths.
+     * Strictly forbids system partitions, Android/data, Android/obb, personal photos/videos/documents,
+     * messenger backups, path traversal, and excluded paths.
      */
     fun isManualDeleteAllowed(
         rawPath: String,
@@ -260,13 +300,8 @@ object FileSafetyGuard {
         ) {
             return false to "Datei befindet sich auf der konfigurierten Ausschlussliste."
         }
-        val relativeUserPath = extractUserStorageRelativePath(lower)
-        if (relativeUserPath != null) {
-            if (relativeUserPath == "/android/data" || relativeUserPath.startsWith("/android/data/") ||
-                relativeUserPath == "/android/obb" || relativeUserPath.startsWith("/android/obb/")
-            ) {
-                return false to "App-Benutzerdaten (Android/data & Android/obb) sind strikt geschützt."
-            }
+        if (isPersonalMediaOrBackup(normalized)) {
+            return false to "Persönliche Fotos, Videos, Dokumente & Messenger-Backups sind strikt geschützt."
         }
         return true to "Manuelle Einzeldatei-Löschung nach Benutzerbestätigung erlaubt."
     }
@@ -280,7 +315,6 @@ object FileSafetyGuard {
             val canonicalRoot = allowedRoot.canonicalFile
             val canonicalTarget = file.canonicalFile
             val insideRoot = canonicalTarget.path.startsWith(canonicalRoot.path + File.separator)
-            // Reject symlinks (canonical path differs from normalized absolute path)
             val isSymlink = file.absoluteFile.canonicalPath != file.absoluteFile.toPath().normalize().toString()
             insideRoot && !isSymlink && file.isFile
         } catch (_: Exception) {
